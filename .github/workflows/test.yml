@@ -25,6 +25,11 @@ jobs:
           miniconda-version: latest
           python-version: "3.10"
 
+      - name: Install Clang NVPTX front end
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang
+
       - name: Install NVIDIA nvcc front end
         run: |
           conda create --prefix "$PWD/.nvcc" \
@@ -36,10 +41,11 @@ jobs:
           python --version
           gcc --version
           g++ --version
+          clang++ --version
           "$PWD/.nvcc/bin/nvcc" --version
 
       - name: Check Python syntax
-        run: python -m py_compile ascend_migrate.py nvcc_ascend.py
+        run: python -m py_compile ascend_migrate.py nvcc_ascend.py npuir_ascend.py
 
       - name: Run hardware-independent tests
         run: python -m unittest discover -s tests -v

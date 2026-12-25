@@ -11,3 +11,14 @@ Original notice:
   Licensed under the Apache License, Version 2.0.
 
 The original SPDX notices are retained in the derived example files.
+
+The HIVM runtime examples are derived from the AscendNPU-IR VecAdd integration
+example:
+
+  https://github.com/Ascend/AscendNPU-IR/tree/master/bishengir/test/Integration/HIVM/VecAdd
+
+Original notice:
+  Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
+  Licensed under the Apache License, Version 2.0.
+
+Modification notices are retained in the derived host sources.

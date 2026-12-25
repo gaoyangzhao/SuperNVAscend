@@ -2,12 +2,12 @@
 
 ## Development setup
 
-Follow the nvcc installation steps in [README.md](README.md). The Python sources and tests use only the standard library.
+Follow the nvcc and Clang installation steps in [README.md](README.md). The Python sources and tests use only the standard library.
 
 Run all hardware-independent checks before submitting a change:
 
 ```bash
-python -m py_compile ascend_migrate.py nvcc_ascend.py
+python -m py_compile ascend_migrate.py nvcc_ascend.py npuir_ascend.py
 python -m unittest discover -s tests -v
 ```
 
@@ -23,6 +23,14 @@ Do not commit `.nvcc`, `out`, `build`, `__pycache__`, or generated binaries.
 
 A change that leaves unhandled PTX in generated Ascend C is incomplete. Unsupported input should produce a finding and a non-zero exit status.
 
+## Extending the NPU IR lowering
+
+1. Parse and validate the relevant LLVM SSA structure in `LLVMToHIVM`.
+2. Generate valid HIVM MLIR and add focused tests in `tests/test_npuir_ascend.py`.
+3. Reject unsupported control flow, parameters, address spaces, and inline PTX explicitly.
+4. Verify memory-ordering and cache behavior instead of relying on numerical tests alone.
+5. Compile the generated MLIR with `bishengir-compile` and validate it on the target NPU.
+
 ## Ascend validation
 
 For changes affecting generated kernels or the host harness, also run the remote pipeline on an Ascend 910B3:
@@ -35,8 +43,18 @@ For changes affecting generated kernels or the host harness, also run the remote
   --remote-dir <remote-project-directory>
 ```
 
+For NPU IR changes, also run:
+
+```bash
+./npuir_ascend.py \
+  examples/nvcc_packed_reduction.cu \
+  --output out/npuir_reduction \
+  --remote <ascend-host> \
+  --remote-dir <remote-npuir-directory>
+```
+
 Include the command, CANN version, SoC, correctness result, and any new diagnostics in the pull request. CPU-only checks do not cover BiSheng compilation, address-space correctness, binary loading, or NPU execution.
 
 ## Example sources
 
-The packed load/store examples are derived from NVIDIA NCCL. Retain the existing NVIDIA SPDX notices and document substantive changes. Update [NOTICE](NOTICE) when adding third-party source or data.
+The packed load/store examples are derived from NVIDIA NCCL, and the HIVM runtime hosts are derived from AscendNPU-IR integration examples. Retain the existing NVIDIA and Huawei notices and document substantive changes. Update [NOTICE](NOTICE) when adding third-party source or data.
