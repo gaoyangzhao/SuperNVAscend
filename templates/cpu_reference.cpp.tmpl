@@ -1,0 +1,20 @@
+#include <cstdint>
+#include <iostream>
+#include <vector>
+
+int main()
+{
+    constexpr uint64_t nPacks = 1024;
+    uint64_t first = 0;
+    uint64_t second = 0;
+    for (uint64_t i = 0; i < nPacks; ++i) {
+        first += i % 1000 + 1;
+        second += 2 * i % 1000 + 1;
+    }
+    if (first != 500800 || second != 500576) {
+        std::cerr << "reference implementation failed\n";
+        return 1;
+    }
+    std::cout << "PASS CPU reference: (" << first << "," << second << ")\n";
+    return 0;
+}

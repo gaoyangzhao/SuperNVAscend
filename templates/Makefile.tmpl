@@ -1,0 +1,35 @@
+CANN=/usr/local/Ascend/cann
+ASCEND_CC ?= bisheng
+CXXFLAGS=-std=c++17 -O2 -Wall -Wextra
+INCLUDES=-I$(CANN)/include -I$(CANN)/tools/tikcpp/tikcfw -I$(CANN)/tools/tikcpp/tikcfw/interface -I$(CANN)/tools/tikcpp/tikcfw/impl -Ikernel
+
+all: build/{{KERNEL_STEM}}_kernels.o build/{{KERNEL_STEM}}_host build/cpu_reference
+
+build:
+	mkdir -p build
+
+build/kernel_tmp.o: kernel/{{KERNEL_STEM}}.asc kernel/ascend_migration_runtime.h | build
+	$(ASCEND_CC) -c -x cce -O2 kernel/{{KERNEL_STEM}}.asc -o $@ \
+	  --cce-aicore-arch={{ARCH}} \
+	  --cce-aicore-input-parameter-size=28000 \
+	  --cce-aicore-only \
+	  -mllvm -cce-aicore-function-stack-size=0x8000 \
+	  -mllvm -cce-aicore-stack-size=0x8000 \
+	  -mllvm -cce-aicore-record-overflow=false \
+	  -mllvm -cce-aicore-addr-transform \
+	  -mllvm -cce-aicore-jump-expand=true \
+	  -std=c++17 -fstack-protector-all $(INCLUDES)
+
+build/{{KERNEL_STEM}}_kernels.o: build/kernel_tmp.o
+	ld.lld -m aicorelinux -Ttext=0 $< -static -o $@
+
+build/{{KERNEL_STEM}}_host: host/main.cpp | build
+	g++ $(CXXFLAGS) $< -I$(CANN)/include -L$(CANN)/lib64 -lascendcl -o $@
+
+build/cpu_reference: tests/cpu_reference.cpp | build
+	g++ $(CXXFLAGS) $< -o $@
+
+clean:
+	rm -rf build
+
+.PHONY: all clean

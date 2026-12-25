@@ -1,0 +1,180 @@
+#include "acl/acl.h"
+
+#include <cstdint>
+#include <cstring>
+#include <chrono>
+#include <fstream>
+#include <iostream>
+#include <vector>
+
+struct alignas(16) PackedReductionParam {
+    uint64_t* input;
+    uint64_t* output;
+    uint64_t nPacks;
+};
+
+static bool readBinary(const char* path, std::vector<char>& buffer)
+{
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    if (!input) {
+        return false;
+    }
+    buffer.resize(static_cast<size_t>(input.tellg()));
+    input.seekg(0);
+    return !buffer.empty() && static_cast<bool>(input.read(buffer.data(), buffer.size()));
+}
+
+int main()
+{
+    constexpr uint64_t nPacks = 1024;
+    constexpr size_t bytes = nPacks * 2 * sizeof(uint64_t);
+    std::vector<uint64_t> input(nPacks * 2);
+    uint64_t expectedFirst = 0;
+    uint64_t expectedSecond = 0;
+    for (uint64_t i = 0; i < nPacks; ++i) {
+        input[2 * i] = i % 1000 + 1;
+        input[2 * i + 1] = 2 * i % 1000 + 1;
+        expectedFirst += input[2 * i];
+        expectedSecond += input[2 * i + 1];
+    }
+
+    if (aclInit(nullptr) != ACL_SUCCESS) {
+        std::cerr << "aclInit failed\n";
+        return 1;
+    }
+    if (aclrtSetDevice(0) != ACL_SUCCESS) {
+        std::cerr << "aclrtSetDevice failed\n";
+        return 1;
+    }
+
+    void* deviceInput = nullptr;
+    void* deviceOutput = nullptr;
+    aclrtStream stream = nullptr;
+    aclrtBinHandle binHandle = nullptr;
+    aclrtFuncHandle funcHandle = nullptr;
+    int status = 1;
+    do {
+        if (aclrtMalloc(&deviceInput, bytes, ACL_MEM_MALLOC_HUGE_ONLY) != ACL_SUCCESS ||
+            aclrtMalloc(&deviceOutput, bytes, ACL_MEM_MALLOC_HUGE_ONLY) != ACL_SUCCESS ||
+            aclrtMemcpy(deviceInput, bytes, input.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE) != ACL_SUCCESS ||
+            aclrtCreateStream(&stream) != ACL_SUCCESS) {
+            std::cerr << "device setup failed\n";
+            break;
+        }
+
+        std::vector<char> binary;
+        if (!readBinary("{{KERNEL_STEM}}_kernels.o", binary)) {
+            std::cerr << "cannot read {{KERNEL_STEM}}_kernels.o\n";
+            break;
+        }
+        aclrtBinary binaryObject = aclrtCreateBinary(binary.data(), binary.size());
+        if (binaryObject == nullptr || aclrtBinaryLoad(binaryObject, &binHandle) != ACL_SUCCESS) {
+            std::cerr << "kernel binary load failed\n";
+            if (binaryObject != nullptr) {
+                aclrtDestroyBinary(binaryObject);
+            }
+            break;
+        }
+        aclrtDestroyBinary(binaryObject);
+        if (aclrtBinaryGetFunction(binHandle, "PackedReductionKernel", &funcHandle) != ACL_SUCCESS) {
+            std::cerr << "aclrtBinaryGetFunction failed\n";
+            break;
+        }
+
+        PackedReductionParam param{static_cast<uint64_t*>(deviceInput), static_cast<uint64_t*>(deviceOutput), nPacks};
+        aclrtLaunchKernelCfg cfg;
+        aclrtLaunchKernelAttr attrs[3];
+        attrs[0].id = ACL_RT_LAUNCH_KERNEL_ATTR_SCHEM_MODE;
+        attrs[0].value.schemMode = 1;
+        attrs[1].id = ACL_RT_LAUNCH_KERNEL_ATTR_TIMEOUT_US;
+        attrs[1].value.timeoutUs.timeoutLow = 600000000;
+        attrs[1].value.timeoutUs.timeoutHigh = 0;
+        attrs[2].id = ACL_RT_LAUNCH_KERNEL_ATTR_ENGINE_TYPE;
+        attrs[2].value.engineType = ACL_RT_ENGINE_TYPE_AIV;
+        cfg.numAttrs = 3;
+        cfg.attrs = attrs;
+        if (aclrtLaunchKernelWithHostArgs(funcHandle, 1, stream, &cfg, &param, sizeof(param), nullptr, 0) != ACL_SUCCESS) {
+            std::cerr << "kernel launch failed\n";
+            break;
+        }
+        if (aclrtSynchronizeStream(stream) != ACL_SUCCESS) {
+            std::cerr << "stream synchronization failed\n";
+            break;
+        }
+
+        std::vector<uint64_t> output(2, 0);
+        if (aclrtMemcpy(output.data(), 2 * sizeof(uint64_t), deviceOutput, 2 * sizeof(uint64_t), ACL_MEMCPY_DEVICE_TO_HOST) != ACL_SUCCESS) {
+            std::cerr << "output copy failed\n";
+            break;
+        }
+        if (output[0] != expectedFirst || output[1] != expectedSecond) {
+            std::cerr << "mismatch: got (" << output[0] << "," << output[1] << "), expected ("
+                      << expectedFirst << "," << expectedSecond << ")\n";
+            break;
+        }
+        bool edgeCasesOk = true;
+        constexpr uint64_t testSizes[] = {0, 1, 2, 3, 4, 5, 7, 8, 31, 1023};
+        for (uint64_t testPacks : testSizes) {
+            uint64_t testExpectedFirst = 0;
+            uint64_t testExpectedSecond = 0;
+            for (uint64_t i = 0; i < testPacks; ++i) {
+                testExpectedFirst += input[2 * i];
+                testExpectedSecond += input[2 * i + 1];
+            }
+            std::vector<uint64_t> testOutput(2, 0);
+            PackedReductionParam testParam{static_cast<uint64_t*>(deviceInput), static_cast<uint64_t*>(deviceOutput), testPacks};
+            if (aclrtMemcpy(deviceOutput, bytes, testOutput.data(), 2 * sizeof(uint64_t), ACL_MEMCPY_HOST_TO_DEVICE) != ACL_SUCCESS ||
+                aclrtLaunchKernelWithHostArgs(funcHandle, 1, stream, &cfg, &testParam, sizeof(testParam), nullptr, 0) != ACL_SUCCESS ||
+                aclrtSynchronizeStream(stream) != ACL_SUCCESS ||
+                aclrtMemcpy(testOutput.data(), 2 * sizeof(uint64_t), deviceOutput, 2 * sizeof(uint64_t), ACL_MEMCPY_DEVICE_TO_HOST) != ACL_SUCCESS) {
+                std::cerr << "edge-case execution failed at nPacks=" << testPacks << "\n";
+                edgeCasesOk = false;
+                break;
+            }
+            if (testOutput[0] != testExpectedFirst || testOutput[1] != testExpectedSecond) {
+                std::cerr << "edge-case mismatch at nPacks=" << testPacks << ": got ("
+                          << testOutput[0] << "," << testOutput[1] << "), expected ("
+                          << testExpectedFirst << "," << testExpectedSecond << ")\n";
+                edgeCasesOk = false;
+                break;
+            }
+        }
+        if (!edgeCasesOk) {
+            break;
+        }
+        std::cout << "PASS edge-case pack counts\n";
+        const auto benchmarkStart = std::chrono::steady_clock::now();
+        bool benchmarkOk = true;
+        for (int iteration = 0; iteration < 100; ++iteration) {
+            if (aclrtLaunchKernelWithHostArgs(funcHandle, 1, stream, &cfg, &param, sizeof(param), nullptr, 0) != ACL_SUCCESS ||
+                aclrtSynchronizeStream(stream) != ACL_SUCCESS) {
+                benchmarkOk = false;
+                std::cerr << "benchmark launch failed at iteration " << iteration << "\n";
+                break;
+            }
+        }
+        if (!benchmarkOk) {
+            break;
+        }
+        const auto benchmarkEnd = std::chrono::steady_clock::now();
+        const double benchmarkMs = std::chrono::duration<double, std::milli>(benchmarkEnd - benchmarkStart).count() / 100.0;
+        std::cout << "Average launch+sync time per iteration: " << benchmarkMs << " ms\n";
+        std::cout << "PASS packed reduction: (" << output[0] << "," << output[1] << ")\n";
+        status = 0;
+    } while (false);
+
+    if (deviceInput != nullptr) {
+        aclrtFree(deviceInput);
+    }
+    if (deviceOutput != nullptr) {
+        aclrtFree(deviceOutput);
+    }
+    if (stream != nullptr) {
+        aclrtDestroyStream(stream);
+    }
+    if (binHandle != nullptr) {
+        aclrtBinaryUnLoad(binHandle);
+    }
+    aclFinalize();
+    return status;
+}

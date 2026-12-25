@@ -1,0 +1,13 @@
+SuperNVAscend
+Copyright 2026 The SuperNVAscend contributors
+
+This repository includes examples derived from NVIDIA NCCL,
+src/device/op128.h:
+
+  https://github.com/NVIDIA/nccl/blob/master/src/device/op128.h
+
+Original notice:
+  Copyright (c) 2016-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+  Licensed under the Apache License, Version 2.0.
+
+The original SPDX notices are retained in the derived example files.

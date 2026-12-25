@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtual environments and project-local CUDA toolkit
+.venv/
+.nvcc/
+
+# Generated migration projects and compiler outputs
+out/
+build/
+*.o
+*.egg-info/
+dist/
