@@ -57,9 +57,21 @@ CANN rtDevBinaryRegister + rtKernelLaunch on Ascend 910B3
 
 The [AscendNPU IR architecture](https://ascendnpu-ir.readthedocs.io/en/latest/sources/introduction/architecture.html) uses `bishengir-compile` for MLIR compilation and `hivmc` for low-level LLVM IR and binary generation. The generated host harness uses the CANN runtime headers under `pkg_inc` and links `libruntime` and `libascendcl`.
 
-The current lowering is a structured Python converter that produces real HIVM MLIR. A registered C++ MLIR pass has not been implemented. It recognizes the verified reduction CFG, parameter loads, loop phis, packed inline PTX, and output dependencies, and rejects unsupported instructions. Static memref capacities preserve the runtime ABI while `nPacks` remains dynamic. Volatile scalar GM accesses use the verified `disableDCache = 0 : i32` cache-bypass form.
+The current lowering is a structured Python converter that produces real HIVM MLIR. It recognizes the verified reduction CFG, parameter loads, loop phis, packed inline PTX, and output dependencies, and rejects unsupported instructions. Static memref capacities preserve the runtime ABI while `nPacks` remains dynamic. Volatile scalar GM accesses use the verified `disableDCache = 0 : i32` cache-bypass form.
 
-Run the complete path:
+A separate native C++ MLIR pass is now implemented in `mlir/NVVMToHIVMPass.cpp`. It supports both by-value parameter structures and direct `ptr, ptr, i64` parameters, emits dynamic `memref<?xi64>` with `memref_as_ptr`, and has passed the same NPU checks in both forms. See [the native pass build and integration guide](mlir/README.md).
+
+Run the native integration checks after building the toolchain and plugin:
+
+```bash
+python3 mlir/tests/run_integration.py \
+  --npuir-build /data/zgy/npuir-build \
+  --plugin-build /data/zgy/super-nvascend-mlir-build
+```
+
+A successful run prints `PASS native C++ pass case: struct` and `PASS native C++ pass case: direct`.
+
+Run the Python lowering path:
 
 ```bash
 ./npuir_ascend.py \
@@ -178,6 +190,7 @@ The NPU IR path was verified with Clang 14, `bishengir-compile 0.1.0`, and Ascen
 - Automatically generated HIVM matched `(500800,500576)` at 1024 packs.
 - All `nPacks = 0,1,2,3,4,5,7,8,31,1023,1024` checks passed.
 - GM load/store cache-bypass lowering passed the same checks.
+- The native C++ MLIR pass passed both `struct` and `direct` integration cases, including dynamic-memref ABI execution.
 
 PTX/Ascend C reference environment: CUDA 12.4.131, CANN 9.0, BiSheng/Clang 15.0.5, and Ascend 910B3 (`dav-c220`).
 
@@ -194,7 +207,7 @@ These timings describe the Ascend launch-and-synchronize path only; they are not
 python -m unittest discover -s tests -v
 ```
 
-The suite covers inline-PTX migration, real nvcc PTX generation, PTX lowering, Clang NVVM/LLVM IR generation, structured HIVM lowering, unsupported-instruction blocking, generated artifacts, and CPU reference execution. GitHub Actions installs Clang and nvcc for the hardware-independent tests. BiSheng/BiShengIR compilation and NPU execution require the remote Ascend environment.
+The suite covers inline-PTX migration, real nvcc PTX generation, PTX lowering, Clang NVVM/LLVM IR generation, structured HIVM lowering, unsupported-instruction blocking, generated artifacts, and CPU reference execution. GitHub Actions installs Clang and nvcc for the hardware-independent tests. The native C++ pass additionally has an integration runner for both parameter forms and dynamic memref execution. BiSheng/BiShengIR compilation and NPU execution require the remote Ascend environment.
 
 ## Secondary source-migration utility
 
@@ -212,7 +225,8 @@ Use `nvcc_ascend.py` for the nvcc-front-end/BiSheng-back-end pipeline, or `npuir
 
 - The host harness, parameter layout, and expected workload are specific to `PackedReductionKernel`.
 - PTX support is limited to the instruction classes listed above.
-- The NPU IR lowering accepts only the verified reduction CFG and a maximum of 1024 packs. General dynamic-memref ABI lowering and a registered C++ MLIR pass remain future work.
+- The NPU IR lowering accepts only the verified reduction CFG. Arbitrary signatures and general control flow remain unsupported. The native C++ pass also accepts both structure and direct parameters with dynamic memref descriptors.
+- Multi-block `blockIdx` mapping remains under investigation. Current reduction integration tests use one block.
 - Thread/block mapping, shared memory, warp collectives, atomics, and full CUDA memory-ordering semantics require additional lowering implementations.
 - The example uses linear 64-bit storage and does not implement ND/NZ tensor-layout conversion.
 - Only Ascend 910B3 has been executed on hardware. Other SoC mappings require independent validation.

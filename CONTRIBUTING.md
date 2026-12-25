@@ -31,6 +31,18 @@ A change that leaves unhandled PTX in generated Ascend C is incomplete. Unsuppor
 4. Verify memory-ordering and cache behavior instead of relying on numerical tests alone.
 5. Compile the generated MLIR with `bishengir-compile` and validate it on the target NPU.
 
+## Native C++ pass development
+
+Follow [mlir/README.md](mlir/README.md) for the matching BiShengIR build, RTTI configuration, plugin loading, and dynamic-memref ABI. Run both native integration cases after changing the pass:
+
+```bash
+python3 mlir/tests/run_integration.py \
+  --npuir-build <bishengir-build-directory> \
+  --plugin-build <plugin-build-directory>
+```
+
+The expected results are `PASS native C++ pass case: struct` and `PASS native C++ pass case: direct`.
+
 ## Ascend validation
 
 For changes affecting generated kernels or the host harness, also run the remote pipeline on an Ascend 910B3:

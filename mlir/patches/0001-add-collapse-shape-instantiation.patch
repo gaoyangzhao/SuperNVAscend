@@ -1,0 +1,13 @@
+--- a/bishengir/lib/Dialect/Tensor/Transforms/PropagateReshape/Utils.cpp
++++ b/bishengir/lib/Dialect/Tensor/Transforms/PropagateReshape/Utils.cpp
+@@ -236,6 +236,10 @@ template void updateDimensionalOp<mlir::hfusion::ReduceWithIndexOp>(
+ template void collapseAndReplace<mlir::tensor::ExpandShapeOp>(
+     PatternRewriter &rewriter, mlir::tensor::ExpandShapeOp reshapeOp, Type ty,
+     Value newVal, Operation *definingOp);
++
++template void collapseAndReplace<mlir::tensor::CollapseShapeOp>(
++    PatternRewriter &rewriter, mlir::tensor::CollapseShapeOp reshapeOp, Type ty,
++    Value newVal, Operation *definingOp);
+
+ LogicalResult computeExpandPad(OpBuilder &rewriter, tensor::PadOp &padOp,
+                                ArrayRef<ReassociationIndices> reassociation,
