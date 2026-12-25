@@ -13,7 +13,7 @@ defaults:
 
 jobs:
   unit-and-frontend-tests:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     timeout-minutes: 15
     steps:
       - name: Check out repository
@@ -31,7 +31,15 @@ jobs:
             --override-channels -c nvidia \
             cuda-nvcc=12.4.131 cuda-cudart-dev=12.4.127 -y
 
-      - name: Run hardware-independent tests
+      - name: Show compiler versions
         run: |
-          python -m py_compile ascend_migrate.py nvcc_ascend.py
-          python -m unittest discover -s tests -v
+          python --version
+          gcc --version
+          g++ --version
+          "$PWD/.nvcc/bin/nvcc" --version
+
+      - name: Check Python syntax
+        run: python -m py_compile ascend_migrate.py nvcc_ascend.py
+
+      - name: Run hardware-independent tests
+        run: python -m unittest discover -s tests -v
