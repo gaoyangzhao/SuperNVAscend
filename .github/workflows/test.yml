@@ -45,7 +45,15 @@ jobs:
           "$PWD/.nvcc/bin/nvcc" --version
 
       - name: Check Python syntax
-        run: python -m py_compile ascend_migrate.py nvcc_ascend.py npuir_ascend.py nvvm_ascend.py
+        run: python -m py_compile ascend_migrate.py nvcc_ascend.py npuir_ascend.py nvvm_ascend.py host_codegen.py library_codegen.py source_abi.py migrate_library.py
 
       - name: Run hardware-independent tests
         run: python -m unittest discover -s tests -v
+
+      - name: Test original CPU library build
+        run: |
+          python -m pip install "cmake>=3.27"
+          cmake -S third_party/cuda-cmake -B out/cuda-cmake-cpu \
+            -DVECTOR_ADD_USE_ASCEND=OFF -DVECTOR_ADD_ENABLE_CUDA=OFF
+          cmake --build out/cuda-cmake-cpu -j 2
+          ctest --test-dir out/cuda-cmake-cpu --output-on-failure

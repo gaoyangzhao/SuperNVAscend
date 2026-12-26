@@ -1,6 +1,6 @@
 # Native C++ NVVM/LLVM → AscendNPU IR pass
 
-This directory contains `NVVMToHIVMPass`, a loadable C++ MLIR pass. It recognizes the fixed `PackedReductionKernel` control-flow structure and also lowers selected single-basic-block kernels through the SSA-based `StraightLine` module. Output contains real `func.func` operations and GM memref accesses.
+This directory contains `NVVMToHIVMPass`, a loadable C++ MLIR pass. It recognizes the fixed `PackedReductionKernel` control-flow structure and lowers selected generic kernels through the SSA-based `StraightLine` module. In addition to single-block kernels, thread-block mode supports scalar branch/loop CFG and logical `blockIdx.x`, `blockDim.x`, and `threadIdx.x`. Output contains real `func.func` operations and GM memref accesses. `KernelABI.cpp` exports the resulting parameter and execution metadata.
 
 ## Verified input forms
 
@@ -10,10 +10,12 @@ This directory contains `NVVMToHIVMPass`, a loadable C++ MLIR pass. It recognize
 - Selected straight-line kernels with direct pointers, integer/`f32`/`f64` scalar parameters, and a final explicit `blockId`.
 - One-dimensional `i64` GEP indexing and GM load/store operations.
 - Integer add/sub/mul/and/or/xor/shl, floating add/sub/mul, and integer zext/sext/trunc.
+- Thread-block CFG with `br`, `cond_br`, scalar block arguments, integer `icmp`, scalar `select`, and void returns.
 - Dynamic `memref<?xi64>` and `memref<?xf32>` output with `memref.memref_as_ptr`.
 - Volatile scalar GM accesses lowered with `disableDCache = 0 : i32`.
+- Optional ABI JSON containing execution mode, scalar types, memref element types, and pointer access attributes.
 
-The pass rejects unsupported control flow, operations, address spaces, and pointer forms. It does not emit an unverified fallback. A module may contain multiple selected kernels; the placeholder `blockIdx` global is removed only after all of them have been lowered. An external declaration selected as a kernel produces a diagnostic rather than dereferencing an empty body.
+The pass rejects unsupported control flow, operations, address spaces, and pointer forms. It does not emit an unverified fallback. A module may contain multiple selected kernels; placeholder `blockIdx`, `blockDim`, and `threadIdx` globals are removed only after all of them have been lowered. An external declaration selected as a kernel produces a diagnostic rather than dereferencing an empty body.
 
 ## Build the matching BiShengIR toolchain
 
@@ -90,7 +92,18 @@ Use `--pass-pipeline` because individual command-line pass options are construct
 --pass-pipeline="builtin.module(super-nvvm-to-hivm{straight-line-kernels=NcclSumU64Kernel,NcclSumF32Kernel})"
 ```
 
-The default list covers the five kernels in `examples/nvcc_straight_line.cu`. The NCCL scalar example uses the custom list above. `nvvm_ascend.py` wraps Clang, `opt-14`, MLIR import, this pass, remote BiShengIR compilation, and an optional host validation program.
+The default straight-line list covers the five kernels in `examples/nvcc_straight_line.cu`. The NCCL scalar example uses the custom list above. `nvvm_ascend.py` wraps Clang, `opt-14`, MLIR import, this pass, remote BiShengIR compilation, and an optional host validation program. Its `--thread-block` option selects `thread-block-kernels`, and `--emit-host` adds `abi-output` before generating host bindings.
+
+A thread-block invocation with ABI export is:
+
+```text
+builtin.module(super-nvvm-to-hivm{
+  thread-block-kernels=ConditionalScaleKernel,LoopSumKernel
+  abi-output=build/hivm_control_flow.abi.json
+})
+```
+
+The two execution-mode options are mutually exclusive for the same kernel name.
 
 Compile the generated IR:
 
@@ -112,7 +125,7 @@ allocated pointer, aligned pointer, offset, size[0], stride[0]
 
 The reduction passes two descriptors followed by `nPacks`: 11 64-bit values total. Keep descriptor fields naturally aligned at 8 bytes. An outer `alignas(16)` parameter structure is valid, but applying it to the 40-byte descriptor itself would shift subsequent arguments.
 
-`ScaleKernel` has two descriptors followed by `uint64_t scale` and `uint64_t blockId`. `AxpyKernel` has three descriptors followed by a 32-bit `float`, four bytes of natural padding, and `blockId`. See `examples/hivm_straight_line_main.cpp` and `examples/hivm_nccl_scalar_main.cpp`. These host-side layouts are currently supplied explicitly for each validation program.
+`ScaleKernel` has two descriptors followed by `uint64_t scale` and `uint64_t blockId`. `AxpyKernel` has three descriptors followed by a 32-bit `float`, four bytes of natural padding, and `blockId`. Thread-block kernels append `blockId` and `blockSize`. See `examples/hivm_straight_line_main.cpp` and `examples/hivm_control_flow_main.cpp` for the explicit layouts, and `host_codegen.py` for generated equivalents.
 
 ## Explicit block-ID fallback
 
@@ -120,9 +133,26 @@ The reduction passes two descriptors followed by `nPacks`: 11 64-bit values tota
 
 This is a correctness fallback for logical block indexing. It does not claim that native multi-block `get_block_idx` scheduling has been solved. All 16 output values have been verified on Ascend 910B3.
 
+## Logical threads, CFG, and generated host bindings
+
+Thread-block lowering appends `blockId` and `blockSize` to the direct kernel parameters. The host launches one logical block at a time. A device-side `scf.for` iterates over `threadIdx.x`; `scf.execute_region` preserves the original scalar CFG, including branches, block arguments, loop backedges, and early returns. The implementation is for independent logical threads: it does not provide block synchronization, shared-memory cooperation, or warp semantics.
+
+The `abi-output` pass option writes JSON after lowering. `host_codegen.py` consumes that manifest:
+
+```bash
+python3 host_codegen.py out/control_flow/ir/hivm_control_flow.abi.json \
+  --output out/control_flow/host
+```
+
+It generates `super_launcher.h` and `super_launcher.cpp` with runtime initialization, kernel registration, typed kernel launch functions, parameter structures, and dynamic memref descriptors. Each memref argument has a typed device pointer and element count. Launch functions accept `grid` and, for thread-block kernels, `block_size`. The `nvvm_ascend.py --emit-host` command performs this generation and compiles the bindings; `--run` additionally requires a host validation program.
+
+NVVM integer types are signless, but the native CLI uses the Clang AST to recover original parameter names and source types for direct pointer/scalar kernels. For example, the real `addKernel` parameter `int N` remains `int` in the generated public launcher while its lowered field uses the matching fixed-width storage type. Aggregate/by-value structures are not supported by this generator.
+
+The generated runtime caches one binary/device pair for the process lifetime and reuses its kernel registration. `SuperClose` leaves that shared registration alive; cleanup is registered with `atexit` after successful initialization. A process that needs a different binary or device must use a separate process in the current implementation. File-open and incompatible-context failures produce explicit diagnostics.
+
 ## Integration checks
 
-Run reduction, explicit-block, straight-line, NCCL scalar, and diagnostic checks:
+Run reduction, explicit-block, straight-line, NCCL scalar, control-flow, generated-host, and diagnostic checks:
 
 ```bash
 python3 /path/to/SuperNVAscend/mlir/tests/run_integration.py \
@@ -130,7 +160,7 @@ python3 /path/to/SuperNVAscend/mlir/tests/run_integration.py \
   --plugin-build /data/zgy/super-nvascend-mlir-build
 ```
 
-A successful run prints `PASS native C++ pass case:` for `struct`, `direct`, `explicit-block`, `straight-line`, and `nccl-scalar`, followed by the diagnostic check. The five straight-line and two NCCL scalar kernels each check 16 outputs and two output guards.
+A successful run prints `PASS native C++ pass case:` for `struct`, `direct`, `explicit-block`, `straight-line`, `nccl-scalar`, `control-flow`, and `generated-host`, followed by the diagnostic check. The five straight-line and two NCCL scalar kernels each check 16 outputs and two output guards. Control-flow tests use 4 logical blocks × 8 logical threads, a boundary early return, and loop counts 0 and 5. The generated-host case repeats these checks through ABI-derived launch functions.
 
 Useful options:
 
@@ -142,11 +172,11 @@ python3 mlir/tests/run_integration.py --npuir-build /data/zgy/npuir-build \
 # Run only selected cases; --device applies to straight-line and NCCL scalar hosts.
 python3 mlir/tests/run_integration.py --npuir-build /data/zgy/npuir-build \
   --plugin-build /data/zgy/super-nvascend-mlir-build \
-  --cases straight-line nccl-scalar diagnostics --device 0
+  --cases straight-line nccl-scalar control-flow generated-host diagnostics --device 0
 ```
 
 The fixed reduction and original `BlockAdd` hosts currently select device 0 themselves.
 
 ## Current limits
 
-The pass handles the verified reduction CFG, direct `BlockAdd`, and selected straight-line kernels. The generic path currently requires direct pointer parameters with typed GEP accesses, `i64` memory indices, scalar arithmetic, and a final void return. General control flow, structure parameters, pointer casts, thread indices, warp operations, shared memory, atomics, and complete CUDA memory ordering remain unsupported. Only integer and `f32` examples have been validated on hardware. The frontend uses Clang `-O1` and `opt-14 -opaque-pointers` before `mlir-translate --import-llvm`; general inline PTX import is not supported by this route. Native multi-block `get_block_idx` is not claimed as solved. The NCCL scalar subset is pinned to upstream revision `351f33fd087e0c4d0cfb99f1c61dc13da7996c28` and does not include the complete NCCL library.
+The pass handles the verified reduction CFG, direct `BlockAdd`, selected straight-line kernels, and the tested thread-block scalar CFG. Generic kernels require direct pointer parameters with typed GEP accesses, `i64` memory indices, supported scalar operations, and void returns. Structure parameters, pointer casts, pointer-valued CFG arguments, switch/indirect branches, calls, `gridDim`, `y`/`z` indices, warp operations, shared memory, atomics, and complete CUDA memory ordering remain unsupported. Logical threads run sequentially and cannot synchronize. Only integer and `f32` examples have been validated on hardware. The frontend uses Clang `-O1` and `opt-14 -opaque-pointers` before `mlir-translate --import-llvm`; general inline PTX import is not supported by this route. Native multi-block `get_block_idx` is not claimed as solved. The NCCL scalar subset is pinned to upstream revision `351f33fd087e0c4d0cfb99f1c61dc13da7996c28` and does not include the complete NCCL library.

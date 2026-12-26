@@ -7,7 +7,7 @@ Follow the nvcc and Clang installation steps in [README.md](README.md). The Pyth
 Run all hardware-independent checks before submitting a change:
 
 ```bash
-python -m py_compile ascend_migrate.py nvcc_ascend.py npuir_ascend.py nvvm_ascend.py
+python -m py_compile ascend_migrate.py nvcc_ascend.py npuir_ascend.py nvvm_ascend.py host_codegen.py library_codegen.py source_abi.py migrate_library.py
 python -m unittest discover -s tests -v
 ```
 
@@ -41,7 +41,7 @@ python3 mlir/tests/run_integration.py \
   --plugin-build <plugin-build-directory>
 ```
 
-The expected results are `PASS native C++ pass case:` for `struct`, `direct`, `explicit-block`, `straight-line`, and `nccl-scalar`, followed by the diagnostic check. Use `--compile-only` when no device is available; report that separately from NPU execution.
+The expected results are `PASS native C++ pass case:` for `struct`, `direct`, `explicit-block`, `straight-line`, `nccl-scalar`, `control-flow`, and `generated-host`, followed by the diagnostic check. Use `--compile-only` when no device is available; report that separately from NPU execution. ABI changes must exercise the real `abi-output` manifest and compile and execute the generated host bindings, not only compare generated text.
 
 ## Ascend validation
 
@@ -64,6 +64,19 @@ For NPU IR changes, also run:
   --remote <ascend-host> \
   --remote-dir <remote-npuir-directory>
 ```
+
+For the complete small-library target, run the full migration and installation check:
+
+```bash
+./migrate_library.py \
+  --library third_party/cuda-cmake \
+  --spec third_party/cuda-cmake/migration/vector_add.json \
+  --output out/cuda_cmake \
+  --remote <ascend-host> \
+  --remote-dir <remote-library-directory>
+```
+
+The report is `verified` only after the unchanged original consumer, public API/error tests, CPU backend, installation, and an independent installed-library consumer pass. The semantic mapping must exactly cover every public API parameter. Keep the upstream revision and MIT license in the vendored source and [NOTICE](NOTICE).
 
 Include the command, CANN version, SoC, correctness result, and any new diagnostics in the pull request. CPU-only checks do not cover BiSheng compilation, address-space correctness, binary loading, or NPU execution.
 

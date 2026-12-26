@@ -1,7 +1,9 @@
 #include "ExplicitBlock.h"
+#include "KernelABI.h"
 #include "StraightLine.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -292,7 +294,8 @@ public:
 
   void getDependentDialects(mlir::DialectRegistry &registry) const final {
     registry.insert<mlir::func::FuncDialect, mlir::arith::ArithDialect,
-                    mlir::memref::MemRefDialect, mlir::scf::SCFDialect>();
+                    mlir::cf::ControlFlowDialect, mlir::memref::MemRefDialect,
+                    mlir::scf::SCFDialect>();
   }
 
   Pass::Option<std::string> straightLineKernels{
@@ -300,30 +303,82 @@ public:
       llvm::cl::desc("Comma-separated kernels for direct straight-line lowering"),
       llvm::cl::init("CopyKernel,VolatileCopyKernel,ScaleKernel,AffineKernel,AxpyKernel")};
 
+  Pass::Option<std::string> threadBlockKernels{
+      *this, "thread-block-kernels",
+      llvm::cl::desc("Comma-separated kernels using logical thread-block lowering"),
+      llvm::cl::init("")};
+
+  Pass::Option<std::string> abiOutput{
+      *this, "abi-output",
+      llvm::cl::desc("Write JSON ABI metadata for selected generic kernels"),
+      llvm::cl::init("")};
+
   void runOnOperation() final {
     llvm::SmallVector<llvm::StringRef> straightLineNames;
+    llvm::SmallVector<llvm::StringRef> threadBlockNames;
     llvm::StringRef(straightLineKernels.getValue())
         .split(straightLineNames, ',', -1, false);
-    bool loweredBlockIdx = false;
+    llvm::StringRef(threadBlockKernels.getValue())
+        .split(threadBlockNames, ',', -1, false);
+    for (llvm::StringRef name : threadBlockNames) {
+      if (llvm::is_contained(straightLineNames, name)) {
+        getOperation().emitError("kernel selected for two execution modes: " + name);
+        signalPassFailure();
+        return;
+      }
+    }
+    bool loweredBuiltins = false;
+    bool succeeded = true;
+    llvm::SmallVector<KernelABI> kernelABIs;
     getOperation().walk([&](mlir::LLVM::LLVMFuncOp function) {
       if (function.getName() == "BlockAdd") {
         if (!matchExplicitBlockAdd(function)) {
           function.emitError("unsupported explicit block-indexed kernel structure");
           signalPassFailure();
+          succeeded = false;
           return;
         }
+        std::string name = function.getName().str();
+        auto accesses = captureKernelAccesses(function);
         getOperation()->setAttr("memref.memref_as_ptr",
                                 mlir::UnitAttr::get(&getContext()));
         emitExplicitBlockAdd(function);
-        loweredBlockIdx = true;
+        if (mlir::failed(appendKernelABI(getOperation(), name, false, accesses,
+                                         kernelABIs))) {
+          signalPassFailure();
+          succeeded = false;
+        }
+        loweredBuiltins = true;
+        return;
+      }
+      if (llvm::is_contained(threadBlockNames, function.getName())) {
+        std::string name = function.getName().str();
+        auto accesses = captureKernelAccesses(function);
+        getOperation()->setAttr("memref.memref_as_ptr",
+                                mlir::UnitAttr::get(&getContext()));
+        if (mlir::failed(lowerThreadBlockKernel(function)) ||
+            mlir::failed(appendKernelABI(getOperation(), name, true, accesses,
+                                         kernelABIs))) {
+          signalPassFailure();
+          succeeded = false;
+          return;
+        }
+        loweredBuiltins = true;
         return;
       }
       if (llvm::is_contained(straightLineNames, function.getName())) {
+        std::string name = function.getName().str();
+        auto accesses = captureKernelAccesses(function);
         getOperation()->setAttr("memref.memref_as_ptr",
                                 mlir::UnitAttr::get(&getContext()));
-        if (mlir::failed(lowerStraightLineKernel(function)))
+        if (mlir::failed(lowerStraightLineKernel(function)) ||
+            mlir::failed(appendKernelABI(getOperation(), name, false, accesses,
+                                         kernelABIs))) {
           signalPassFailure();
-        loweredBlockIdx = true;
+          succeeded = false;
+          return;
+        }
+        loweredBuiltins = true;
         return;
       }
       if (function.getName() != "PackedReductionKernel")
@@ -331,14 +386,22 @@ public:
       if (!matchReduction(function)) {
         function.emitError("unsupported NVVM reduction structure");
         signalPassFailure();
+        succeeded = false;
         return;
       }
       getOperation()->setAttr("memref.memref_as_ptr",
                               mlir::UnitAttr::get(&getContext()));
       emitReduction(function);
     });
-    if (loweredBlockIdx &&
-        mlir::failed(removeBlockIdxGlobal(getOperation())))
+    if (!succeeded)
+      return;
+    if (loweredBuiltins &&
+        mlir::failed(removeBuiltinGlobals(getOperation()))) {
+      signalPassFailure();
+      return;
+    }
+    if (!abiOutput.getValue().empty() &&
+        mlir::failed(writeKernelABIs(getOperation(), abiOutput.getValue(), kernelABIs)))
       signalPassFailure();
   }
 };

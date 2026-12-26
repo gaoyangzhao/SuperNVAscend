@@ -4,4 +4,4 @@
 
 bool matchExplicitBlockAdd(mlir::LLVM::LLVMFuncOp function);
 void emitExplicitBlockAdd(mlir::LLVM::LLVMFuncOp function);
-mlir::LogicalResult removeBlockIdxGlobal(mlir::ModuleOp module);
+mlir::LogicalResult removeBuiltinGlobals(mlir::ModuleOp module);

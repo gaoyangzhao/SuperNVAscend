@@ -9,11 +9,17 @@ import sys
 from pathlib import Path
 
 from ascend_migrate import sha
+from host_codegen import generate_bindings
 from nvcc_ascend import deploy
+from source_abi import enrich_manifest, resolve_kernels
 
 
-def kernel_pipeline(kernels):
-    return "builtin.module(super-nvvm-to-hivm{straight-line-kernels=" + ",".join(kernels) + "})"
+def kernel_pipeline(kernels, thread_block=False, abi_output=None):
+    option = "thread-block-kernels" if thread_block else "straight-line-kernels"
+    options = option + "=" + ",".join(kernels)
+    if abi_output is not None:
+        options += " abi-output=" + str(abi_output)
+    return "builtin.module(super-nvvm-to-hivm{" + options + "})"
 
 
 def frontend_version(executable):
@@ -34,12 +40,16 @@ def run_checked(command):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Compile selected straight-line CUDA kernels through the native C++ NVVM-to-HIVM pass")
+        description="Compile selected CUDA kernels through the native C++ NVVM-to-HIVM pass")
     parser.add_argument("input", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--kernels", nargs="+", required=True)
     parser.add_argument("--include", type=Path, action="append", default=[])
     parser.add_argument("--host", type=Path, help="Host validation program using the generated kernel object")
+    parser.add_argument("--thread-block", action="store_true",
+                        help="Lower selected kernels with logical block/thread indices and scalar CFG support")
+    parser.add_argument("--emit-host", action="store_true",
+                        help="Export ABI JSON and generate typed host launcher bindings")
     parser.add_argument("--clang", type=Path)
     parser.add_argument("--opt", type=Path)
     parser.add_argument("--npuir-build", type=Path, default=Path("/data/zgy/npuir-build"))
@@ -63,6 +73,8 @@ def main():
         parser.error("--run requires --host")
     if args.run and not args.remote:
         parser.error("--run currently requires --remote")
+    if args.emit_host and not args.remote:
+        parser.error("--emit-host currently requires --remote")
     if args.host and not args.host.is_file():
         parser.error("--host source does not exist")
 
@@ -89,6 +101,19 @@ def main():
         clang_command.extend(["-I" + str(include.resolve())])
     clang_command.extend([str(args.input.resolve()), "-o", str(original_llvm)])
     run_checked(clang_command)
+    source_ast = None
+    if args.thread_block or args.emit_host:
+        ast_command = [item for item in clang_command[:-3]
+                       if item not in ("-S", "-emit-llvm")]
+        ast_command.extend(["-fsyntax-only", "-Xclang", "-ast-dump=json",
+                            str(args.input.resolve())])
+        ast_result = run_checked(ast_command)
+        source_ast = json.loads(ast_result.stdout)
+        try:
+            args.kernels = resolve_kernels(args.kernels, source_ast)
+        except ValueError as error:
+            parser.error(str(error))
+        (frontend_dir / (args.input.stem + ".ast.json")).write_text(ast_result.stdout)
     opt_command = [str(opt), "-S", "-opaque-pointers", str(original_llvm), "-o", str(llvm)]
     run_checked(opt_command)
 
@@ -99,6 +124,8 @@ def main():
         "{{NPUIR_BUILD}}": str(args.npuir_build),
         "{{PLUGIN_BUILD}}": str(args.plugin_build),
         "{{TARGET}}": args.target,
+        "{{KERNEL_MODE}}": "thread-block-kernels" if args.thread_block else "straight-line-kernels",
+        "{{ABI_OPTION}}": "abi-output=build/" + name + ".abi.json" if args.emit_host else "",
     }
     makefile = (root / "templates" / "NativeMakefile.tmpl").read_text()
     for marker, value in replacements.items():
@@ -113,12 +140,14 @@ def main():
         "frontend": frontend_version(clang),
         "opaque_pointer_normalization": frontend_version(opt),
         "lowering": "native C++ NVVM/LLVM IR to HIVM pass",
-        "kernel_pipeline": kernel_pipeline(args.kernels),
+        "kernel_pipeline": kernel_pipeline(args.kernels, args.thread_block),
+        "execution": "thread_block" if args.thread_block else "straight_line",
         "backend": "bishengir-compile --enable-hivm-compile",
         "target": args.target,
         "input": str(args.input.resolve()),
         "frontend_command": clang_command,
         "opaque_pointer_command": opt_command,
+        "source_ast": "frontend/" + args.input.stem + ".ast.json" if source_ast is not None else None,
         "input_sha256": sha(args.input.read_bytes()),
         "llvm_sha256": sha(llvm.read_bytes()),
         "npuir_build": str(args.npuir_build),
@@ -134,15 +163,44 @@ def main():
     if args.remote:
         try:
             deploy(output, args.remote, args.remote_dir, name,
-                   run=args.run, run_arguments=str(args.device))
-        except subprocess.CalledProcessError as error:
+                   run=args.run and not args.emit_host, run_arguments=str(args.device),
+                   make_target="device" if args.emit_host else "all")
+            if args.emit_host:
+                (output / "ir").mkdir(exist_ok=True)
+                manifest = output / "ir" / (name + ".abi.json")
+                remote_manifest = "{}/build/{}.abi.json".format(
+                    args.remote_dir.rstrip("/"), name)
+                subprocess.run(["scp", "{}:{}".format(args.remote, shlex.quote(remote_manifest)),
+                                str(manifest)], check=True)
+                manifest_data = json.loads(manifest.read_text())
+                if source_ast is not None:
+                    enrich_manifest(manifest_data, source_ast)
+                manifest.write_text(json.dumps(manifest_data, indent=2) + "\n")
+                generate_bindings(manifest_data, output / "host")
+                report["abi_manifest"] = "ir/" + name + ".abi.json"
+                report["abi_sha256"] = sha(manifest.read_bytes())
+                report["host_bindings"] = ["host/super_launcher.h", "host/super_launcher.cpp"]
+                deploy(output, args.remote, args.remote_dir, name,
+                       run=args.run, run_arguments=str(args.device))
+            kernel_object = output / "build" / (name + ".o")
+            remote_object = "{}/build/{}.o".format(args.remote_dir.rstrip("/"), name)
+            subprocess.run(["scp", "{}:{}".format(args.remote, shlex.quote(remote_object)),
+                            str(kernel_object)], check=True)
+            report["kernel_object"] = "build/" + name + ".o"
+            report["kernel_object_sha256"] = sha(kernel_object.read_bytes())
+        except (subprocess.CalledProcessError, OSError, ValueError, KeyError) as error:
             report["status"] = "failed"
-            report["remote_command_returncode"] = error.returncode
+            report["failure"] = str(error)
+            if isinstance(error, subprocess.CalledProcessError):
+                report["remote_command_returncode"] = error.returncode
+                if error.stderr:
+                    report["diagnostic"] = error.stderr
             report_path.write_text(json.dumps(report, indent=2) + "\n")
             remote_report = "{}/migration_report.json".format(args.remote_dir.rstrip("/"))
             subprocess.run(["scp", str(report_path),
                             "{}:{}".format(args.remote, shlex.quote(remote_report))], check=True)
-            sys.exit(error.returncode)
+            print(str(error), file=sys.stderr)
+            sys.exit(getattr(error, "returncode", 1))
         report["status"] = "verified" if args.run else "built"
         report["remote_build"] = "passed"
         if args.run:

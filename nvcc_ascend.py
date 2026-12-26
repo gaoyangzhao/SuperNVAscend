@@ -284,7 +284,7 @@ EXPORT_AIV_META_INFO({name});
 """.format(param=PARAM_STRUCT, name=kernel_name, body=body, metadata=EXPORT_METADATA)
 
 
-def deploy(output, remote, remote_dir, kernel_stem, run=True, run_arguments=""):
+def deploy(output, remote, remote_dir, kernel_stem, run=True, run_arguments="", make_target="all"):
     remote_files = []
     remote_directories = {remote_dir}
     for path in output.rglob("*"):
@@ -298,13 +298,18 @@ def deploy(output, remote, remote_dir, kernel_stem, run=True, run_arguments=""):
     subprocess.run(["ssh", remote, mkdir], check=True)
     for local_path, remote_path in remote_files:
         subprocess.run(["scp", str(local_path), "{}:{}".format(remote, shlex.quote(remote_path))], check=True)
-    command = "cd {} && . /usr/local/Ascend/cann/set_env.sh && make".format(
-        shlex.quote(remote_dir))
+    command = "cd {} && . /usr/local/Ascend/cann/set_env.sh && make {}".format(
+        shlex.quote(remote_dir), shlex.quote(make_target))
     if run:
         command += " && cd build && ./{}_host".format(kernel_stem)
         if run_arguments:
             command += " " + shlex.quote(run_arguments)
-    subprocess.run(["ssh", remote, command], check=True)
+    process = subprocess.run(["ssh", remote, command], text=True, capture_output=True)
+    print(process.stdout, end="")
+    print(process.stderr, end="", file=sys.stderr)
+    if process.returncode:
+        raise subprocess.CalledProcessError(process.returncode, process.args,
+                                            process.stdout, process.stderr)
 
 
 def main():

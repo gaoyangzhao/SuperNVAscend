@@ -86,20 +86,22 @@ void emitExplicitBlockAdd(mlir::LLVM::LLVMFuncOp function) {
   function.erase();
 }
 
-mlir::LogicalResult removeBlockIdxGlobal(mlir::ModuleOp module) {
+mlir::LogicalResult removeBuiltinGlobals(mlir::ModuleOp module) {
   bool used = false;
   module.walk([&](mlir::LLVM::AddressOfOp address) {
-    if (address.getGlobalName() == "blockIdx")
+    llvm::StringRef name = address.getGlobalName();
+    if (name == "blockIdx" || name == "blockDim" || name == "threadIdx")
       used = true;
   });
   if (used)
-    return module.emitError("blockIdx remains used by an unlowered function");
+    return module.emitError("CUDA index placeholder remains used by an unlowered function");
   auto *body = module.getBody();
-  for (auto iterator = body->begin(); iterator != body->end(); ++iterator) {
-    auto global = mlir::dyn_cast<mlir::LLVM::GlobalOp>(&*iterator);
-    if (global && global.getName() == "blockIdx") {
-      global.erase();
-      return mlir::success();
+  for (auto iterator = body->begin(); iterator != body->end();) {
+    auto global = mlir::dyn_cast<mlir::LLVM::GlobalOp>(&*iterator++);
+    if (global) {
+      llvm::StringRef name = global.getName();
+      if (name == "blockIdx" || name == "blockDim" || name == "threadIdx")
+        global.erase();
     }
   }
   return mlir::success();

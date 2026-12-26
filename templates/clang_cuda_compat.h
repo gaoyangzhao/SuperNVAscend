@@ -1,5 +1,9 @@
 #pragma once
 
+#ifndef __CUDACC__
+#define __CUDACC__ 1
+#endif
+
 #define __global__ __attribute__((global))
 #define __device__ __attribute__((device))
 #define __host__ __attribute__((host))
@@ -12,3 +16,6 @@ struct SuperCudaDim3 {
 };
 
 extern __device__ SuperCudaDim3 blockIdx;
+extern __device__ SuperCudaDim3 blockDim;
+extern __device__ SuperCudaDim3 threadIdx;
+extern __device__ SuperCudaDim3 gridDim;

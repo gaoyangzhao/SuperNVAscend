@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 import argparse
+import json
 import os
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 CANN = Path("/usr/local/Ascend/cann")
+sys.path.insert(0, str(ROOT))
+
+from host_codegen import generate_bindings
 
 
 def run(command, **kwargs):
@@ -18,12 +23,12 @@ def main():
     parser.add_argument("--npuir-build", type=Path, required=True)
     parser.add_argument("--plugin-build", type=Path, required=True)
     parser.add_argument("--cases", nargs="+",
-                        choices=["reduction", "explicit-block", "straight-line", "nccl-scalar", "diagnostics"],
-                        default=["reduction", "explicit-block", "straight-line", "nccl-scalar", "diagnostics"])
+                        choices=["reduction", "explicit-block", "straight-line", "nccl-scalar", "control-flow", "generated-host", "diagnostics"],
+                        default=["reduction", "explicit-block", "straight-line", "nccl-scalar", "control-flow", "generated-host", "diagnostics"])
     parser.add_argument("--compile-only", action="store_true",
                         help="Exercise the pass and BiShengIR backend without NPU execution")
     parser.add_argument("--device", type=int, default=0,
-                        help="Device for straight-line and NCCL scalar hosts; other hosts currently use device 0")
+                        help="Device for straight-line, NCCL scalar, and control-flow hosts")
     args = parser.parse_args()
     if args.device < 0:
         parser.error("--device must be non-negative")
@@ -42,21 +47,35 @@ def main():
     ]
     environment["LD_LIBRARY_PATH"] = ":".join(runtime_libraries + [environment.get("LD_LIBRARY_PATH", "")])
 
-    def build_host(source, destination):
-        run([
+    def build_host(source, destination, bindings=None):
+        command = [
             "g++", "-std=c++17", "-O2", str(ROOT / "examples" / source),
+        ]
+        if bindings is not None:
+            command.append(str(bindings / "super_launcher.cpp"))
+            command.append("-I" + str(bindings))
+        command.extend([
             "-I" + str(CANN / "include"),
             "-I" + str(CANN / "include" / "experiment" / "msprof"),
             "-I" + str(CANN / "pkg_inc"),
             "-L" + str(CANN / "lib64"), "-lruntime", "-lascendcl", "-o", str(destination),
-        ], env=environment)
+        ])
+        run(command, env=environment)
 
-    def compile_kernel(fixture, output_stem, case, kernel_names=None):
+    def compile_kernel(fixture, output_stem, case, kernel_names=None,
+                       thread_block_kernels=None, emit_abi=False):
         case.mkdir()
         lowered = case / (output_stem + ".mlir")
-        pipeline = "builtin.module(super-nvvm-to-hivm)"
+        options = []
         if kernel_names is not None:
-            pipeline = "builtin.module(super-nvvm-to-hivm{straight-line-kernels=" + kernel_names + "})"
+            options.append("straight-line-kernels=" + kernel_names)
+        if thread_block_kernels is not None:
+            options.append("thread-block-kernels=" + thread_block_kernels)
+        if emit_abi:
+            options.append("abi-output=" + str(case / (output_stem + ".abi.json")))
+        pipeline = "builtin.module(super-nvvm-to-hivm)"
+        if options:
+            pipeline = "builtin.module(super-nvvm-to-hivm{" + " ".join(options) + "})"
         run([
             str(opt), str(ROOT / "mlir" / "tests" / fixture),
             "--load-pass-plugin=" + str(plugin),
@@ -87,7 +106,7 @@ def main():
         source = directory / "unsupported_straight_line.mlir"
         source.write_text("""module {
   llvm.func @ScaleKernel(%arg0: !llvm.ptr, %arg1: !llvm.ptr, %arg2: i64) {
-    %0 = llvm.icmp \"eq\" %arg2, %arg2 : i64
+    %0 = llvm.sdiv %arg2, %arg2 : i64
     %1 = llvm.getelementptr %arg0[%arg2] : (!llvm.ptr, i64) -> !llvm.ptr, i64
     %2 = llvm.load %1 : !llvm.ptr -> i64
     %3 = llvm.getelementptr %arg1[%arg2] : (!llvm.ptr, i64) -> !llvm.ptr, i64
@@ -100,7 +119,7 @@ def main():
             str(opt), str(source), "--load-pass-plugin=" + str(plugin),
             '--pass-pipeline=builtin.module(super-nvvm-to-hivm)',
         ], env=environment, text=True, capture_output=True)
-        if result.returncode == 0 or "unsupported straight-line LLVM instruction" not in result.stderr:
+        if result.returncode == 0 or "unsupported LLVM kernel instruction" not in result.stderr:
             print(result.stdout, end="")
             print(result.stderr, end="")
             raise SystemExit("unsupported instruction did not produce the expected diagnostic")
@@ -111,7 +130,7 @@ def main():
             str(opt), str(declaration), "--load-pass-plugin=" + str(plugin),
             '--pass-pipeline=builtin.module(super-nvvm-to-hivm)',
         ], env=environment, text=True, capture_output=True)
-        if result.returncode == 0 or "requires one basic block" not in result.stderr:
+        if result.returncode == 0 or "requires a non-empty body" not in result.stderr:
             print(result.stdout, end="")
             print(result.stderr, end="")
             raise SystemExit("external declaration did not produce the expected diagnostic")
@@ -151,6 +170,26 @@ def main():
             compile_kernel("nvcc_nccl_scalar.mlir", "hivm_nccl_scalar", case,
                            "NcclSumU64Kernel,NcclSumF32Kernel")
             verify(host, case, "nccl-scalar", args.device)
+
+        if "control-flow" in args.cases:
+            host = directory / "hivm_control_flow_host"
+            build_host("hivm_control_flow_main.cpp", host)
+            case = directory / "control-flow"
+            compile_kernel("nvcc_control_flow.mlir", "hivm_control_flow", case,
+                           thread_block_kernels="ConditionalScaleKernel,LoopSumKernel")
+            verify(host, case, "control-flow", args.device)
+
+        if "generated-host" in args.cases:
+            case = directory / "generated-host"
+            compile_kernel("nvcc_control_flow.mlir", "hivm_control_flow", case,
+                           thread_block_kernels="ConditionalScaleKernel,LoopSumKernel",
+                           emit_abi=True)
+            bindings = case / "bindings"
+            generate_bindings(json.loads((case / "hivm_control_flow.abi.json").read_text()),
+                              bindings)
+            host = directory / "hivm_generated_control_flow_host"
+            build_host("hivm_generated_control_flow_main.cpp", host, bindings)
+            verify(host, case, "generated-host", args.device)
 
         if "diagnostics" in args.cases:
             check_diagnostics(directory)

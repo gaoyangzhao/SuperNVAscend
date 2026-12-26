@@ -1,0 +1,25 @@
+{
+  "name": "vectorAddCUDA",
+  "kernel_name": "addKernel",
+  "kernel_source": "cuda/kernel.cu",
+  "backend_source": "vector_add_backend.cpp",
+  "kernel": "_Z9addKernelPKfS0_Pfi",
+  "upstream": {
+    "repository": "https://github.com/deependujha/cuda-cmake",
+    "revision": "3f0420ebefb638a4464c3cc8490e02e78aaba60e",
+    "license": "MIT"
+  },
+  "public_header": "cuda/kernel.cuh",
+  "binary": "kernel.o",
+  "device": 0,
+  "parameters": [
+    {"name": "A", "role": "input", "count": "N"},
+    {"name": "B", "role": "input", "count": "N"},
+    {"name": "C", "role": "output", "count": "N"},
+    {"name": "N", "role": "scalar"}
+  ],
+  "grid": "(N + 255) / 256",
+  "block_size": 256,
+  "zero_parameter": "N",
+  "non_negative": ["N"]
+}

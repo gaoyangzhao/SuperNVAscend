@@ -59,7 +59,7 @@ The [AscendNPU IR architecture](https://ascendnpu-ir.readthedocs.io/en/latest/so
 
 The current lowering is a structured Python converter that produces real HIVM MLIR. It recognizes the verified reduction CFG, parameter loads, loop phis, packed inline PTX, and output dependencies, and rejects unsupported instructions. Static memref capacities preserve the runtime ABI while `nPacks` remains dynamic. Volatile scalar GM accesses use the verified `disableDCache = 0 : i32` cache-bypass form.
 
-A separate native C++ MLIR pass is implemented in `mlir/NVVMToHIVMPass.cpp`. It supports both by-value parameter structures and direct `ptr, ptr, i64` parameters for the reduction. The `StraightLine` lowering handles selected single-block kernels with direct pointers, scalar parameters, one-dimensional `i64` indexing, integer arithmetic, `f32`/`f64` arithmetic, casts, and volatile GM accesses. It lowers `blockIdx.x` to an explicit logical `blockId` argument; the host launches each logical block separately. Dynamic memrefs use `memref_as_ptr`. Kernel names are selected with the `straight-line-kernels` pass option. See [the native pass build and integration guide](mlir/README.md).
+The native C++ MLIR pass in `mlir/NVVMToHIVMPass.cpp` supports both by-value parameter structures and direct `ptr, ptr, i64` parameters for the fixed reduction. The generic lowering handles selected single-block kernels with direct pointers, scalar parameters, one-dimensional `i64` indexing, integer arithmetic, `f32`/`f64` arithmetic, casts, and volatile GM accesses. The `thread-block-kernels` mode additionally supports scalar CFG branches, loop backedges and block arguments, `icmp`, `select`, and the `x` components of `blockIdx`, `blockDim`, and `threadIdx`. `blockIdx.x` is an explicit logical `blockId`; each logical block runs a `scf.for` over its logical threads. Dynamic memrefs use `memref_as_ptr`. See [the native pass build and integration guide](mlir/README.md).
 
 Run the native integration checks after building the toolchain and plugin:
 
@@ -69,7 +69,7 @@ python3 mlir/tests/run_integration.py \
   --plugin-build /data/zgy/super-nvascend-mlir-build
 ```
 
-A successful run covers `struct`, `direct`, `explicit-block`, `straight-line`, `nccl-scalar`, and the diagnostic checks. Use `--compile-only` to run the pass and BiShengIR backend without allocating an NPU. `--cases` selects individual checks, and `--device` selects the device for the straight-line and NCCL scalar hosts.
+A successful run covers `struct`, `direct`, `explicit-block`, `straight-line`, `nccl-scalar`, `control-flow`, `generated-host`, and the diagnostic checks. Use `--compile-only` to run the pass, BiShengIR backend, and host compiler without allocating an NPU. `--cases` selects individual checks, and `--device` selects the device for the straight-line, NCCL scalar, and control-flow hosts.
 
 `nvvm_ascend.py` is the unified command for the native straight-line path. It runs Clang and `opt-14` on the front-end machine, generates a remote build, and can run a supplied host validation program:
 
@@ -85,6 +85,42 @@ A successful run covers `struct`, `direct`, `explicit-block`, `straight-line`, `
 ```
 
 The generated object is `build/hivm_nccl_scalar.o`. The command records frontend commands, versions, kernel selection, source/LLVM hashes, and build/run status in `migration_report.json`. A host program is required for execution and currently supplies the kernel-specific parameter descriptors. Omit `--run` for a remote build without NPU execution. The local Clang and remote BiShengIR locations can be overridden with `--clang`, `--opt`, `--npuir-build`, and `--plugin-build`.
+
+For logical thread/block execution and generated host bindings:
+
+```bash
+./nvvm_ascend.py examples/nvcc_control_flow.cu \
+  --output out/control_flow \
+  --kernels ConditionalScaleKernel LoopSumKernel \
+  --thread-block --emit-host \
+  --host examples/hivm_generated_control_flow_main.cpp \
+  --remote 10.0.2.202 \
+  --remote-dir /data/zgy/SuperNVAscend/out/control-flow-cli \
+  --run --device 0
+```
+
+`--emit-host` exports `ir/hivm_control_flow.abi.json` from the lowered signatures and generates `host/super_launcher.h` plus `host/super_launcher.cpp`. The generated API includes `SuperOpen`, `SuperStream`, `SuperClose`, and a typed `SuperLaunch<Kernel>` function for each kernel. Memref arguments become typed device pointers with element counts; the wrappers construct descriptors and launch the requested logical grid. The bindings are compiled even when no validation host is supplied. A validation host is still required for semantic correctness checks and `--run`. The generated launchers cover the selected generic kernels; the fixed reduction host remains handwritten.
+
+## Complete small-library migration
+
+The repository includes the complete public API and CPU/CUDA sources of [`deependujha/cuda-cmake`](https://github.com/deependujha/cuda-cmake), pinned to `3f0420ebefb638a4464c3cc8490e02e78aaba60e` under `third_party/cuda-cmake` with its MIT license. The target library exposes `vectorAddCUDA` and `vectorAddCPU`. This is a deliberately small full-library target, not a partial NCCL migration.
+
+Run the complete migration, original consumer tests, installation, and an independent installed-library consumer with:
+
+```bash
+./migrate_library.py \
+  --library third_party/cuda-cmake \
+  --spec third_party/cuda-cmake/migration/vector_add.json \
+  --output out/cuda_cmake \
+  --remote 10.0.2.202 \
+  --remote-dir /data/zgy/SuperNVAscend/out/cuda-cmake-library
+```
+
+`source_abi.py` uses the Clang AST to recover original parameter names, signedness, and C++ types, including `int N`, while the native pass exports the actual lowered signature. `library_codegen.py` consumes the explicit semantic mapping in the JSON spec to generate buffer ownership, checked copies, launch, synchronization, and exception handling. The mapping describes input/output roles, element counts, and launch geometry; it is not an inference engine for arbitrary host APIs.
+
+The original `src/main.cc` is compiled unchanged. The CMake integration preserves the original `my_cuda_library`, `my_cpu_library`, and `cc_code` target names. The install tree contains `libmy_cuda_library.a`, `libmy_cpu_library.a`, `kernel.o`, and the public headers. The generated runtime caches the device binary and registration for the process lifetime, avoiding duplicate kernel registration, and registers cleanup through `atexit`.
+
+`out/cuda_cmake/library_report.json` records source types, upstream revision, public symbols, artifacts, and test status. `verified` requires the original consumer, API/error tests, CPU comparison, installation, and the independent linked consumer to pass on 910B3. Remote compiler diagnostics are retained in the migration report on failure.
 
 Run the Python lowering path:
 
@@ -208,6 +244,9 @@ The NPU IR path was verified with Clang 14, `bishengir-compile 0.1.0`, and Ascen
 - The native C++ MLIR pass passed `struct`, `direct`, and explicit-logical-block-ID integration cases, including dynamic-memref ABI execution.
 - `CopyKernel`, `VolatileCopyKernel`, `ScaleKernel`, `AffineKernel`, and `AxpyKernel` each matched 16 outputs and two output guards on Ascend 910B3.
 - The NCCL-derived scalar `NcclSumU64Kernel` and `NcclSumF32Kernel` passed the same style of NPU validation. The unified `nvvm_ascend.py` command also completed remote compilation and execution with `status: verified`.
+- `ConditionalScaleKernel` passed 4 logical blocks × 8 logical threads, including an out-of-range early return. `LoopSumKernel` passed loop counts 0 and 5, exercising scalar CFG block arguments and a backedge.
+- ABI JSON export and generated host bindings were validated on both control-flow kernels through the complete `--thread-block --emit-host --run` command. Bindings-only generation and compilation also passed with `status: built`.
+- The complete `cuda-cmake` vector library passed its unchanged original consumer, API/boundary/error tests, CPU backend comparison, installation, and an independent installed-static-library consumer on 910B3. `library_report.json` is `verified` and both original public function symbols are exported.
 
 PTX/Ascend C reference environment: CUDA 12.4.131, CANN 9.0, BiSheng/Clang 15.0.5, and Ascend 910B3 (`dav-c220`).
 
@@ -224,7 +263,7 @@ These timings describe the Ascend launch-and-synchronize path only; they are not
 python -m unittest discover -s tests -v
 ```
 
-The suite covers inline-PTX migration, real nvcc PTX generation, PTX lowering, Clang NVVM/LLVM IR generation, structured HIVM lowering, unsupported-instruction blocking, generated artifacts, native CLI frontend generation, and CPU reference execution. GitHub Actions installs Clang and nvcc for the hardware-independent tests. The native C++ pass additionally has an integration runner for reduction, straight-line kernels, the NCCL scalar subset, dynamic memref execution, and diagnostics. BiSheng/BiShengIR compilation and NPU execution require the remote Ascend environment.
+The suite covers inline-PTX migration, real nvcc PTX generation, PTX lowering, Clang NVVM/LLVM IR generation, structured HIVM lowering, unsupported-instruction blocking, generated artifacts, native CLI frontend generation, ABI-driven host binding generation, source-level API extraction, library backend generation, and CPU reference execution. GitHub Actions installs Clang and nvcc for the hardware-independent tests. The native C++ pass additionally has an integration runner for reduction, straight-line kernels, the NCCL scalar subset, dynamic memref execution, and diagnostics. BiSheng/BiShengIR compilation and NPU execution require the remote Ascend environment.
 
 ## Secondary source-migration utility
 
@@ -236,16 +275,16 @@ The suite covers inline-PTX migration, real nvcc PTX generation, PTX lowering, C
   --output out/packed_reduction
 ```
 
-Use `nvcc_ascend.py` for the nvcc-front-end/BiSheng-back-end pipeline, `npuir_ascend.py` for the fixed Python NVVM reduction lowering, or `nvvm_ascend.py` for the native C++ straight-line pipeline.
+Use `nvcc_ascend.py` for the nvcc-front-end/BiSheng-back-end pipeline, `npuir_ascend.py` for the fixed Python NVVM reduction lowering, or `nvvm_ascend.py` for the native C++ generic-kernel pipeline.
 
 ## Current boundaries
 
-- The reduction host harness and parameter layout remain specific to `PackedReductionKernel`. Straight-line and NCCL scalar hosts explicitly describe their dynamic memref and logical-block-ID ABI; the tool does not yet generate general host/library bindings.
+- The reduction host harness and parameter layout remain specific to `PackedReductionKernel`. Selected generic kernels can export ABI JSON and typed host bindings. The native path uses the Clang AST to preserve source parameter names and signedness for direct pointer/scalar kernels. Aggregate/by-value structures and arbitrary host API inference remain unsupported; the complete small-library path uses an explicit semantic mapping.
 - PTX support is limited to the instruction classes listed above.
-- The Python NPU IR lowering accepts only the verified reduction CFG. The native straight-line path accepts selected single-basic-block kernels with direct pointers and scalar parameters. Verified memory accesses use one-dimensional `i64` GEP indices; arbitrary control flow, structures in the generic path, and general pointer manipulation are rejected.
+- The Python NPU IR lowering accepts only the verified reduction CFG. The native straight-line mode requires one basic block. Thread-block mode supports scalar `br`/`cond_br` CFG, block arguments, integer comparisons, and select. Switch/indirect branches, structure parameters in the generic path, pointer-valued block arguments, general pointer manipulation, and calls remain unsupported.
 - Integer and `f32` kernels have been executed on hardware. `f64` arithmetic lowering exists but has not been validated on hardware.
-- The explicit `blockId` fallback is implemented and verified. Native multi-block `get_block_idx` mapping remains under investigation and is not enabled as a supported path.
-- Thread indices, shared memory, warp collectives, atomics, general inline PTX import, and full CUDA memory-ordering semantics require additional lowering implementations.
+- The explicit logical `blockId` fallback is implemented and verified. Native multi-block `get_block_idx` mapping remains under investigation. Logical threads execute sequentially within each block; cross-thread synchronization and the associated CUDA memory semantics are not implemented.
+- Only the `x` components of `blockIdx`, `blockDim`, and `threadIdx` are mapped. `gridDim`, `y`/`z` dimensions, warp collectives, shared memory, atomics, general inline PTX import, and full CUDA memory ordering require additional implementations.
 - The examples use linear 64-bit or 32-bit storage and do not implement ND/NZ tensor-layout conversion. The vendored NCCL scalar subset is not the complete NCCL device library.
 - Only Ascend 910B3 has been executed on hardware. Other SoC mappings require independent validation.
 

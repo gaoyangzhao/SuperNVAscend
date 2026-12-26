@@ -30,3 +30,14 @@ Original notice:
   Licensed under the Apache License, Version 2.0.
 
 Modification notices are retained in the derived host sources.
+
+The complete vector-add library sources in third_party/cuda-cmake are from:
+
+  https://github.com/deependujha/cuda-cmake
+  Revision: 3f0420ebefb638a4464c3cc8490e02e78aaba60e
+
+Original license: MIT, Copyright (c) 2022 Roboflow.
+The original license is retained in third_party/cuda-cmake/LICENSE.
+The CMake integration and added validation sources are modifications for the
+Ascend backend. The upstream revision and semantic mapping are recorded in
+third_party/cuda-cmake/migration/vector_add.json.
