@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+from ascend_migrate import sha
+from nvcc_ascend import deploy
+
+
+def kernel_pipeline(kernels):
+    return "builtin.module(super-nvvm-to-hivm{straight-line-kernels=" + ",".join(kernels) + "})"
+
+
+def frontend_version(executable):
+    result = subprocess.run([str(executable), "--version"], text=True, capture_output=True)
+    if result.returncode:
+        print(result.stderr, file=sys.stderr)
+        sys.exit(result.returncode)
+    return result.stdout.splitlines()[0]
+
+
+def run_checked(command):
+    result = subprocess.run(command, text=True, capture_output=True)
+    if result.returncode:
+        print(result.stderr, file=sys.stderr)
+        sys.exit(result.returncode)
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Compile selected straight-line CUDA kernels through the native C++ NVVM-to-HIVM pass")
+    parser.add_argument("input", type=Path)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--kernels", nargs="+", required=True)
+    parser.add_argument("--include", type=Path, action="append", default=[])
+    parser.add_argument("--host", type=Path, help="Host validation program using the generated kernel object")
+    parser.add_argument("--clang", type=Path)
+    parser.add_argument("--opt", type=Path)
+    parser.add_argument("--npuir-build", type=Path, default=Path("/data/zgy/npuir-build"))
+    parser.add_argument("--plugin-build", type=Path, default=Path("/data/zgy/super-nvascend-mlir-build"))
+    parser.add_argument("--target", default="Ascend910B3")
+    parser.add_argument("--remote", help="Ascend host used for MLIR import, compilation, and optional execution")
+    parser.add_argument("--remote-dir", default="/tmp/nvvm_ascend")
+    parser.add_argument("--device", type=int, default=0)
+    parser.add_argument("--run", action="store_true", help="Run the supplied host program after a remote build")
+    args = parser.parse_args()
+
+    if not args.input.is_file():
+        parser.error("input CUDA source does not exist")
+    if not args.kernels or any(re.fullmatch(r"[A-Za-z_]\w*", name) is None for name in args.kernels):
+        parser.error("every kernel must be a C++ identifier")
+    if re.fullmatch(r"[A-Za-z_]\w*", args.input.stem) is None:
+        parser.error("input filename stem must be a C++ identifier")
+    if args.device < 0:
+        parser.error("--device must be non-negative")
+    if args.run and not args.host:
+        parser.error("--run requires --host")
+    if args.run and not args.remote:
+        parser.error("--run currently requires --remote")
+    if args.host and not args.host.is_file():
+        parser.error("--host source does not exist")
+
+    clang = args.clang or shutil.which("clang++")
+    opt = args.opt or shutil.which("opt-14")
+    if not clang or not Path(clang).is_file():
+        parser.error("Clang with NVPTX support is required; use --clang")
+    if not opt or not Path(opt).is_file():
+        parser.error("opt-14 is required for opaque-pointer normalization; use --opt")
+    root = Path(__file__).resolve().parent
+    output = args.output.resolve()
+    frontend_dir = output / "frontend"
+    frontend_dir.mkdir(parents=True, exist_ok=True)
+    (output / "build").mkdir(exist_ok=True)
+    name = re.sub(r"^nvcc_", "hivm_", args.input.stem)
+    original_llvm = frontend_dir / (args.input.stem + "_O1.ll")
+    llvm = frontend_dir / (args.input.stem + ".ll")
+    clang_command = [
+        str(clang), "-x", "cuda", "--cuda-device-only", "-nocudainc", "-nocudalib",
+        "--cuda-gpu-arch=sm_70", "-S", "-emit-llvm", "-O1", "-std=c++14",
+        "-include", str(root / "templates" / "clang_cuda_compat.h"),
+    ]
+    for include in args.include:
+        clang_command.extend(["-I" + str(include.resolve())])
+    clang_command.extend([str(args.input.resolve()), "-o", str(original_llvm)])
+    run_checked(clang_command)
+    opt_command = [str(opt), "-S", "-opaque-pointers", str(original_llvm), "-o", str(llvm)]
+    run_checked(opt_command)
+
+    replacements = {
+        "{{NAME}}": name,
+        "{{INPUT_STEM}}": args.input.stem,
+        "{{KERNELS}}": ",".join(args.kernels),
+        "{{NPUIR_BUILD}}": str(args.npuir_build),
+        "{{PLUGIN_BUILD}}": str(args.plugin_build),
+        "{{TARGET}}": args.target,
+    }
+    makefile = (root / "templates" / "NativeMakefile.tmpl").read_text()
+    for marker, value in replacements.items():
+        makefile = makefile.replace(marker, value)
+    (output / "Makefile").write_text(makefile)
+    if args.host:
+        (output / "host").mkdir(exist_ok=True)
+        shutil.copyfile(args.host, output / "host" / "main.cpp")
+
+    report = {
+        "status": "frontend-ready",
+        "frontend": frontend_version(clang),
+        "opaque_pointer_normalization": frontend_version(opt),
+        "lowering": "native C++ NVVM/LLVM IR to HIVM pass",
+        "kernel_pipeline": kernel_pipeline(args.kernels),
+        "backend": "bishengir-compile --enable-hivm-compile",
+        "target": args.target,
+        "input": str(args.input.resolve()),
+        "frontend_command": clang_command,
+        "opaque_pointer_command": opt_command,
+        "input_sha256": sha(args.input.read_bytes()),
+        "llvm_sha256": sha(llvm.read_bytes()),
+        "npuir_build": str(args.npuir_build),
+        "plugin_build": str(args.plugin_build),
+        "host_validation_supplied": bool(args.host),
+        "host_validation_program": str(args.host.resolve()) if args.host else None,
+        "remote": args.remote,
+        "remote_dir": args.remote_dir if args.remote else None,
+        "findings": [],
+    }
+    report_path = output / "migration_report.json"
+    report_path.write_text(json.dumps(report, indent=2) + "\n")
+    if args.remote:
+        try:
+            deploy(output, args.remote, args.remote_dir, name,
+                   run=args.run, run_arguments=str(args.device))
+        except subprocess.CalledProcessError as error:
+            report["status"] = "failed"
+            report["remote_command_returncode"] = error.returncode
+            report_path.write_text(json.dumps(report, indent=2) + "\n")
+            remote_report = "{}/migration_report.json".format(args.remote_dir.rstrip("/"))
+            subprocess.run(["scp", str(report_path),
+                            "{}:{}".format(args.remote, shlex.quote(remote_report))], check=True)
+            sys.exit(error.returncode)
+        report["status"] = "verified" if args.run else "built"
+        report["remote_build"] = "passed"
+        if args.run:
+            report["remote_build_and_run"] = "passed"
+            report["device"] = args.device
+        report_path.write_text(json.dumps(report, indent=2) + "\n")
+        remote_report = "{}/migration_report.json".format(args.remote_dir.rstrip("/"))
+        subprocess.run(["scp", str(report_path), "{}:{}".format(args.remote, shlex.quote(remote_report))], check=True)
+    print(json.dumps(report, indent=2))
+
+
+if __name__ == "__main__":
+    main()

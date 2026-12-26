@@ -1,0 +1,41 @@
+NPUIR_BUILD ?= {{NPUIR_BUILD}}
+PLUGIN_BUILD ?= {{PLUGIN_BUILD}}
+CANN ?= /usr/local/Ascend/cann
+TARGET ?= {{TARGET}}
+NAME := {{NAME}}
+KERNELS := {{KERNELS}}
+BUILD := build
+LLVM_INPUT := frontend/{{INPUT_STEM}}.ll
+LLVM_MLIR := $(BUILD)/$(NAME).llvm.mlir
+HIVM_MLIR := $(BUILD)/$(NAME).mlir
+OBJECT := $(BUILD)/$(NAME).o
+HOST := $(BUILD)/$(NAME)_host
+HOST_SOURCE := $(wildcard host/main.cpp)
+
+.PHONY: all clean
+all: $(OBJECT) $(if $(HOST_SOURCE),$(HOST),)
+
+$(BUILD):
+	mkdir -p $@
+
+$(LLVM_MLIR): $(LLVM_INPUT) | $(BUILD)
+	$(NPUIR_BUILD)/bin/mlir-translate --import-llvm $< -o $@
+
+$(HIVM_MLIR): $(LLVM_MLIR) | $(BUILD)
+	$(NPUIR_BUILD)/bin/bishengir-opt $< \
+	  --load-pass-plugin=$(PLUGIN_BUILD)/SuperNVAscendPass.so \
+	  --pass-pipeline='builtin.module(super-nvvm-to-hivm{straight-line-kernels=$(KERNELS)})' \
+	  -o $@
+
+$(OBJECT): $(HIVM_MLIR)
+	PATH=$(NPUIR_BUILD)/bin:$(CANN)/bin:$$PATH \
+	  $(NPUIR_BUILD)/bin/bishengir-compile $< -o $@ \
+	  --enable-hivm-compile --target=$(TARGET)
+
+$(HOST): host/main.cpp $(OBJECT)
+	g++ -std=c++17 -O2 $< \
+	  -I$(CANN)/include -I$(CANN)/include/experiment/msprof -I$(CANN)/pkg_inc \
+	  -L$(CANN)/lib64 -lruntime -lascendcl -o $@
+
+clean:
+	rm -rf $(BUILD)

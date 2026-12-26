@@ -7,7 +7,7 @@ Follow the nvcc and Clang installation steps in [README.md](README.md). The Pyth
 Run all hardware-independent checks before submitting a change:
 
 ```bash
-python -m py_compile ascend_migrate.py nvcc_ascend.py npuir_ascend.py
+python -m py_compile ascend_migrate.py nvcc_ascend.py npuir_ascend.py nvvm_ascend.py
 python -m unittest discover -s tests -v
 ```
 
@@ -33,7 +33,7 @@ A change that leaves unhandled PTX in generated Ascend C is incomplete. Unsuppor
 
 ## Native C++ pass development
 
-Follow [mlir/README.md](mlir/README.md) for the matching BiShengIR build, RTTI configuration, plugin loading, and dynamic-memref ABI. Run both native integration cases after changing the pass:
+Follow [mlir/README.md](mlir/README.md) for the matching BiShengIR build, RTTI configuration, plugin loading, and dynamic-memref ABI. Run all native integration and diagnostic cases after changing the pass:
 
 ```bash
 python3 mlir/tests/run_integration.py \
@@ -41,7 +41,7 @@ python3 mlir/tests/run_integration.py \
   --plugin-build <plugin-build-directory>
 ```
 
-The expected results are `PASS native C++ pass case: struct` and `PASS native C++ pass case: direct`.
+The expected results are `PASS native C++ pass case:` for `struct`, `direct`, `explicit-block`, `straight-line`, and `nccl-scalar`, followed by the diagnostic check. Use `--compile-only` when no device is available; report that separately from NPU execution.
 
 ## Ascend validation
 
@@ -69,4 +69,4 @@ Include the command, CANN version, SoC, correctness result, and any new diagnost
 
 ## Example sources
 
-The packed load/store examples are derived from NVIDIA NCCL, and the HIVM runtime hosts are derived from AscendNPU-IR integration examples. Retain the existing NVIDIA and Huawei notices and document substantive changes. Update [NOTICE](NOTICE) when adding third-party source or data.
+The packed load/store examples and scalar reduce subset are derived from NVIDIA NCCL, and the HIVM runtime hosts are derived from AscendNPU-IR integration examples. Retain the existing NVIDIA and Huawei notices, upstream revision identifiers, and substantive-change notices. Update [NOTICE](NOTICE) when adding third-party source or data. The NCCL subset is not evidence of complete NCCL support.

@@ -284,7 +284,7 @@ EXPORT_AIV_META_INFO({name});
 """.format(param=PARAM_STRUCT, name=kernel_name, body=body, metadata=EXPORT_METADATA)
 
 
-def deploy(output, remote, remote_dir, kernel_stem):
+def deploy(output, remote, remote_dir, kernel_stem, run=True, run_arguments=""):
     remote_files = []
     remote_directories = {remote_dir}
     for path in output.rglob("*"):
@@ -298,8 +298,12 @@ def deploy(output, remote, remote_dir, kernel_stem):
     subprocess.run(["ssh", remote, mkdir], check=True)
     for local_path, remote_path in remote_files:
         subprocess.run(["scp", str(local_path), "{}:{}".format(remote, shlex.quote(remote_path))], check=True)
-    command = "cd {} && . /usr/local/Ascend/cann/set_env.sh && make && cd build && ./{}_host".format(
-        shlex.quote(remote_dir), kernel_stem)
+    command = "cd {} && . /usr/local/Ascend/cann/set_env.sh && make".format(
+        shlex.quote(remote_dir))
+    if run:
+        command += " && cd build && ./{}_host".format(kernel_stem)
+        if run_arguments:
+            command += " " + shlex.quote(run_arguments)
     subprocess.run(["ssh", remote, command], check=True)
 
 

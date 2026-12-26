@@ -59,7 +59,7 @@ The [AscendNPU IR architecture](https://ascendnpu-ir.readthedocs.io/en/latest/so
 
 The current lowering is a structured Python converter that produces real HIVM MLIR. It recognizes the verified reduction CFG, parameter loads, loop phis, packed inline PTX, and output dependencies, and rejects unsupported instructions. Static memref capacities preserve the runtime ABI while `nPacks` remains dynamic. Volatile scalar GM accesses use the verified `disableDCache = 0 : i32` cache-bypass form.
 
-A separate native C++ MLIR pass is now implemented in `mlir/NVVMToHIVMPass.cpp`. It supports both by-value parameter structures and direct `ptr, ptr, i64` parameters, emits dynamic `memref<?xi64>` with `memref_as_ptr`, and has passed the same NPU checks in both forms. See [the native pass build and integration guide](mlir/README.md).
+A separate native C++ MLIR pass is implemented in `mlir/NVVMToHIVMPass.cpp`. It supports both by-value parameter structures and direct `ptr, ptr, i64` parameters for the reduction. The `StraightLine` lowering handles selected single-block kernels with direct pointers, scalar parameters, one-dimensional `i64` indexing, integer arithmetic, `f32`/`f64` arithmetic, casts, and volatile GM accesses. It lowers `blockIdx.x` to an explicit logical `blockId` argument; the host launches each logical block separately. Dynamic memrefs use `memref_as_ptr`. Kernel names are selected with the `straight-line-kernels` pass option. See [the native pass build and integration guide](mlir/README.md).
 
 Run the native integration checks after building the toolchain and plugin:
 
@@ -69,7 +69,22 @@ python3 mlir/tests/run_integration.py \
   --plugin-build /data/zgy/super-nvascend-mlir-build
 ```
 
-A successful run prints `PASS native C++ pass case: struct` and `PASS native C++ pass case: direct`.
+A successful run covers `struct`, `direct`, `explicit-block`, `straight-line`, `nccl-scalar`, and the diagnostic checks. Use `--compile-only` to run the pass and BiShengIR backend without allocating an NPU. `--cases` selects individual checks, and `--device` selects the device for the straight-line and NCCL scalar hosts.
+
+`nvvm_ascend.py` is the unified command for the native straight-line path. It runs Clang and `opt-14` on the front-end machine, generates a remote build, and can run a supplied host validation program:
+
+```bash
+./nvvm_ascend.py examples/nvcc_nccl_scalar.cu \
+  --output out/native_nccl \
+  --kernels NcclSumU64Kernel NcclSumF32Kernel \
+  --include third_party/nccl \
+  --host examples/hivm_nccl_scalar_main.cpp \
+  --remote 10.0.2.202 \
+  --remote-dir /data/zgy/SuperNVAscend/out/native-nccl-cli \
+  --run --device 0
+```
+
+The generated object is `build/hivm_nccl_scalar.o`. The command records frontend commands, versions, kernel selection, source/LLVM hashes, and build/run status in `migration_report.json`. A host program is required for execution and currently supplies the kernel-specific parameter descriptors. Omit `--run` for a remote build without NPU execution. The local Clang and remote BiShengIR locations can be overridden with `--clang`, `--opt`, `--npuir-build`, and `--plugin-build`.
 
 Run the Python lowering path:
 
@@ -85,7 +100,7 @@ Replace the host and directory for your environment. The generated project conta
 
 ## Repository status
 
-The verified example is derived from the packed load/store operations in [NVIDIA NCCL `src/device/op128.h`](https://github.com/NVIDIA/nccl/blob/master/src/device/op128.h). The implementation currently covers one `PackedReductionKernel` and its fixed host-side parameter structure and test workload.
+The packed example is derived from [NVIDIA NCCL `src/device/op128.h`](https://github.com/NVIDIA/nccl/blob/master/src/device/op128.h). The repository also contains an explicitly bounded NCCL scalar subset in `third_party/nccl/nccl_scalar_reduce.h`, pinned to upstream revision `351f33fd087e0c4d0cfb99f1c61dc13da7996c28`. It preserves the `BytePack` → `FuncSum` → `Apply_Reduce` → `applyReduce` call chain for 32/64-bit scalar types. `examples/nvcc_nccl_scalar.cu` validates `uint64_t` and `float` instantiations. This subset does not constitute a complete NCCL migration.
 
 Supported PTX constructs in this vertical slice:
 
@@ -104,7 +119,7 @@ Two-component vector accesses are lowered to two scalar 64-bit accesses. Unsuppo
 - Linux x86_64.
 - Python 3.9 or later.
 - Conda for the project-local nvcc installation.
-- Clang with NVPTX support for the NPU IR path (`clang` on Ubuntu 22.04 is verified).
+- Clang with NVPTX support for the NPU IR path (`clang` on Ubuntu 22.04 is verified), plus `opt-14` for the native C++ pass input.
 - GNU Make and a C++17 compiler for CPU checks.
 
 ### Ascend machine
@@ -112,7 +127,7 @@ Two-component vector accesses are lowered to two scalar 64-bit accesses. Unsuppo
 - Ascend 910B3 for the verified configuration.
 - CANN installed at `/usr/local/Ascend/cann`.
 - `bisheng`, `ld.lld`, AscendCL, and a C++17 host compiler.
-- `bishengir-compile` for the NPU IR path, plus CANN `pkg_inc` headers and `libruntime` for the runtime host.
+- `bishengir-compile` for the NPU IR path, plus CANN `pkg_inc` headers and `libruntime` for the runtime host. The native C++ pass toolchain and plugin build are described in [mlir/README.md](mlir/README.md).
 - SSH access from the front-end machine.
 
 The nvcc front-end stage does not require an NVIDIA GPU.
@@ -190,7 +205,9 @@ The NPU IR path was verified with Clang 14, `bishengir-compile 0.1.0`, and Ascen
 - Automatically generated HIVM matched `(500800,500576)` at 1024 packs.
 - All `nPacks = 0,1,2,3,4,5,7,8,31,1023,1024` checks passed.
 - GM load/store cache-bypass lowering passed the same checks.
-- The native C++ MLIR pass passed both `struct` and `direct` integration cases, including dynamic-memref ABI execution.
+- The native C++ MLIR pass passed `struct`, `direct`, and explicit-logical-block-ID integration cases, including dynamic-memref ABI execution.
+- `CopyKernel`, `VolatileCopyKernel`, `ScaleKernel`, `AffineKernel`, and `AxpyKernel` each matched 16 outputs and two output guards on Ascend 910B3.
+- The NCCL-derived scalar `NcclSumU64Kernel` and `NcclSumF32Kernel` passed the same style of NPU validation. The unified `nvvm_ascend.py` command also completed remote compilation and execution with `status: verified`.
 
 PTX/Ascend C reference environment: CUDA 12.4.131, CANN 9.0, BiSheng/Clang 15.0.5, and Ascend 910B3 (`dav-c220`).
 
@@ -207,7 +224,7 @@ These timings describe the Ascend launch-and-synchronize path only; they are not
 python -m unittest discover -s tests -v
 ```
 
-The suite covers inline-PTX migration, real nvcc PTX generation, PTX lowering, Clang NVVM/LLVM IR generation, structured HIVM lowering, unsupported-instruction blocking, generated artifacts, and CPU reference execution. GitHub Actions installs Clang and nvcc for the hardware-independent tests. The native C++ pass additionally has an integration runner for both parameter forms and dynamic memref execution. BiSheng/BiShengIR compilation and NPU execution require the remote Ascend environment.
+The suite covers inline-PTX migration, real nvcc PTX generation, PTX lowering, Clang NVVM/LLVM IR generation, structured HIVM lowering, unsupported-instruction blocking, generated artifacts, native CLI frontend generation, and CPU reference execution. GitHub Actions installs Clang and nvcc for the hardware-independent tests. The native C++ pass additionally has an integration runner for reduction, straight-line kernels, the NCCL scalar subset, dynamic memref execution, and diagnostics. BiSheng/BiShengIR compilation and NPU execution require the remote Ascend environment.
 
 ## Secondary source-migration utility
 
@@ -219,16 +236,17 @@ The suite covers inline-PTX migration, real nvcc PTX generation, PTX lowering, C
   --output out/packed_reduction
 ```
 
-Use `nvcc_ascend.py` for the nvcc-front-end/BiSheng-back-end pipeline, or `npuir_ascend.py` for the NVVM/LLVM-to-AscendNPU-IR pipeline.
+Use `nvcc_ascend.py` for the nvcc-front-end/BiSheng-back-end pipeline, `npuir_ascend.py` for the fixed Python NVVM reduction lowering, or `nvvm_ascend.py` for the native C++ straight-line pipeline.
 
 ## Current boundaries
 
-- The host harness, parameter layout, and expected workload are specific to `PackedReductionKernel`.
+- The reduction host harness and parameter layout remain specific to `PackedReductionKernel`. Straight-line and NCCL scalar hosts explicitly describe their dynamic memref and logical-block-ID ABI; the tool does not yet generate general host/library bindings.
 - PTX support is limited to the instruction classes listed above.
-- The NPU IR lowering accepts only the verified reduction CFG. Arbitrary signatures and general control flow remain unsupported. The native C++ pass also accepts both structure and direct parameters with dynamic memref descriptors.
-- Multi-block `blockIdx` mapping remains under investigation. Current reduction integration tests use one block.
-- Thread/block mapping, shared memory, warp collectives, atomics, and full CUDA memory-ordering semantics require additional lowering implementations.
-- The example uses linear 64-bit storage and does not implement ND/NZ tensor-layout conversion.
+- The Python NPU IR lowering accepts only the verified reduction CFG. The native straight-line path accepts selected single-basic-block kernels with direct pointers and scalar parameters. Verified memory accesses use one-dimensional `i64` GEP indices; arbitrary control flow, structures in the generic path, and general pointer manipulation are rejected.
+- Integer and `f32` kernels have been executed on hardware. `f64` arithmetic lowering exists but has not been validated on hardware.
+- The explicit `blockId` fallback is implemented and verified. Native multi-block `get_block_idx` mapping remains under investigation and is not enabled as a supported path.
+- Thread indices, shared memory, warp collectives, atomics, general inline PTX import, and full CUDA memory-ordering semantics require additional lowering implementations.
+- The examples use linear 64-bit or 32-bit storage and do not implement ND/NZ tensor-layout conversion. The vendored NCCL scalar subset is not the complete NCCL device library.
 - Only Ascend 910B3 has been executed on hardware. Other SoC mappings require independent validation.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for development and validation guidelines.

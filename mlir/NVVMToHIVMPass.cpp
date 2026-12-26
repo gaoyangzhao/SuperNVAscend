@@ -1,3 +1,6 @@
+#include "ExplicitBlock.h"
+#include "StraightLine.h"
+
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
@@ -8,6 +11,7 @@
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassRegistry.h"
 #include "mlir/Tools/Plugins/PassPlugin.h"
+#include "llvm/ADT/STLExtras.h"
 
 namespace {
 using mlir::Block;
@@ -275,6 +279,9 @@ class NVVMToHIVMPass final
     : public mlir::PassWrapper<NVVMToHIVMPass,
                                mlir::OperationPass<mlir::ModuleOp>> {
 public:
+  NVVMToHIVMPass() = default;
+  NVVMToHIVMPass(const NVVMToHIVMPass &other) : PassWrapper(other) {}
+
   mlir::StringRef getArgument() const final {
     return "super-nvvm-to-hivm";
   }
@@ -288,8 +295,37 @@ public:
                     mlir::memref::MemRefDialect, mlir::scf::SCFDialect>();
   }
 
+  Pass::Option<std::string> straightLineKernels{
+      *this, "straight-line-kernels",
+      llvm::cl::desc("Comma-separated kernels for direct straight-line lowering"),
+      llvm::cl::init("CopyKernel,VolatileCopyKernel,ScaleKernel,AffineKernel,AxpyKernel")};
+
   void runOnOperation() final {
+    llvm::SmallVector<llvm::StringRef> straightLineNames;
+    llvm::StringRef(straightLineKernels.getValue())
+        .split(straightLineNames, ',', -1, false);
+    bool loweredBlockIdx = false;
     getOperation().walk([&](mlir::LLVM::LLVMFuncOp function) {
+      if (function.getName() == "BlockAdd") {
+        if (!matchExplicitBlockAdd(function)) {
+          function.emitError("unsupported explicit block-indexed kernel structure");
+          signalPassFailure();
+          return;
+        }
+        getOperation()->setAttr("memref.memref_as_ptr",
+                                mlir::UnitAttr::get(&getContext()));
+        emitExplicitBlockAdd(function);
+        loweredBlockIdx = true;
+        return;
+      }
+      if (llvm::is_contained(straightLineNames, function.getName())) {
+        getOperation()->setAttr("memref.memref_as_ptr",
+                                mlir::UnitAttr::get(&getContext()));
+        if (mlir::failed(lowerStraightLineKernel(function)))
+          signalPassFailure();
+        loweredBlockIdx = true;
+        return;
+      }
       if (function.getName() != "PackedReductionKernel")
         return;
       if (!matchReduction(function)) {
@@ -301,6 +337,9 @@ public:
                               mlir::UnitAttr::get(&getContext()));
       emitReduction(function);
     });
+    if (loweredBlockIdx &&
+        mlir::failed(removeBlockIdxGlobal(getOperation())))
+      signalPassFailure();
   }
 };
 } // namespace

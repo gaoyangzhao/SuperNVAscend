@@ -45,7 +45,7 @@ jobs:
           "$PWD/.nvcc/bin/nvcc" --version
 
       - name: Check Python syntax
-        run: python -m py_compile ascend_migrate.py nvcc_ascend.py npuir_ascend.py
+        run: python -m py_compile ascend_migrate.py nvcc_ascend.py npuir_ascend.py nvvm_ascend.py
 
       - name: Run hardware-independent tests
         run: python -m unittest discover -s tests -v

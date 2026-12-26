@@ -1,13 +1,21 @@
 SuperNVAscend
 Copyright 2026 The SuperNVAscend contributors
 
-This repository includes examples derived from NVIDIA NCCL,
-src/device/op128.h:
+This repository includes examples and a scalar device-function subset derived
+from NVIDIA NCCL, src/device/op128.h and src/device/reduce_kernel.h:
 
   https://github.com/NVIDIA/nccl/blob/master/src/device/op128.h
+  https://github.com/NVIDIA/nccl/blob/master/src/device/reduce_kernel.h
 
-Original notice:
+The extracted subset in third_party/nccl/nccl_scalar_reduce.h is pinned to
+upstream revision 351f33fd087e0c4d0cfb99f1c61dc13da7996c28. It contains only
+32/64-bit scalar FuncSum support, not the complete NCCL device implementation.
+
+Original notices:
   Copyright (c) 2016-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+  (src/device/op128.h)
+  Copyright (c) 2015-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+  (src/device/reduce_kernel.h)
   Licensed under the Apache License, Version 2.0.
 
 The original SPDX notices are retained in the derived example files.
