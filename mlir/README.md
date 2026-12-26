@@ -36,7 +36,7 @@ The patch adds the missing `collapseAndReplace<CollapseShapeOp>` explicit instan
 Configure a minimal build:
 
 ```bash
-cmake third-party/llvm-project/llvm -G Ninja -B /data/zgy/npuir-build \
+cmake third-party/llvm-project/llvm -G Ninja -B /path/to/npuir-build \
   -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_EXE_LINKER_FLAGS=-rdynamic \
@@ -48,7 +48,7 @@ cmake third-party/llvm-project/llvm -G Ninja -B /data/zgy/npuir-build \
   -DMLIR_ENABLE_BINDINGS_PYTHON=OFF \
   -DLLVM_CCACHE_BUILD=OFF \
   -DLLVM_INSTALL_UTILS=ON \
-  -DCMAKE_INSTALL_PREFIX=/data/zgy/npuir-install \
+  -DCMAKE_INSTALL_PREFIX=/path/to/npuir-install \
   -DLLVM_BSPUB_DAVINCI_BISHENGIR=ON \
   -DBSPUB_DAVINCI_BISHENGIR=ON \
   -DBISHENGIR_PUBLISH=ON \
@@ -57,7 +57,7 @@ cmake third-party/llvm-project/llvm -G Ninja -B /data/zgy/npuir-build \
   -DLLVM_INCLUDE_EXAMPLES=OFF \
   -DLLVM_INCLUDE_BENCHMARKS=OFF
 
-ninja -C /data/zgy/npuir-build -j 64 \
+ninja -C /path/to/npuir-build -j 64 \
   bishengir-opt bishengir-compile mlir-translate
 ```
 
@@ -67,21 +67,21 @@ ninja -C /data/zgy/npuir-build -j 64 \
 
 ```bash
 cmake -S /path/to/SuperNVAscend/mlir \
-  -B /data/zgy/super-nvascend-mlir-build -G Ninja \
+  -B /path/to/super-nvascend-mlir-build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
-  -DMLIR_DIR=/data/zgy/npuir-build/lib/cmake/mlir \
-  -DLLVM_DIR=/data/zgy/npuir-build/lib/cmake/llvm
-cmake --build /data/zgy/super-nvascend-mlir-build -j 16
+  -DMLIR_DIR=/path/to/npuir-build/lib/cmake/mlir \
+  -DLLVM_DIR=/path/to/npuir-build/lib/cmake/llvm
+cmake --build /path/to/super-nvascend-mlir-build -j 16
 ```
 
 Run the registered pass:
 
 ```bash
-export PATH=/data/zgy/npuir-build/bin:/usr/local/Ascend/cann/bin:$PATH
+export PATH=/path/to/npuir-build/bin:/usr/local/Ascend/cann/bin:$PATH
 
-/data/zgy/npuir-build/bin/bishengir-opt \
+/path/to/npuir-build/bin/bishengir-opt \
   /path/to/SuperNVAscend/mlir/tests/nvcc_mlir_reduction_O1.mlir \
-  --load-pass-plugin=/data/zgy/super-nvascend-mlir-build/SuperNVAscendPass.so \
+  --load-pass-plugin=/path/to/super-nvascend-mlir-build/SuperNVAscendPass.so \
   --pass-pipeline="builtin.module(super-nvvm-to-hivm)" \
   -o hivm_reduction.mlir
 ```
@@ -108,7 +108,7 @@ The two execution-mode options are mutually exclusive for the same kernel name.
 Compile the generated IR:
 
 ```bash
-/data/zgy/npuir-build/bin/bishengir-compile \
+/path/to/npuir-build/bin/bishengir-compile \
   hivm_reduction.mlir -o hivm_reduction.o \
   --enable-hivm-compile --target=Ascend910B3
 ```
@@ -156,8 +156,8 @@ Run reduction, explicit-block, straight-line, NCCL scalar, control-flow, generat
 
 ```bash
 python3 /path/to/SuperNVAscend/mlir/tests/run_integration.py \
-  --npuir-build /data/zgy/npuir-build \
-  --plugin-build /data/zgy/super-nvascend-mlir-build
+  --npuir-build /path/to/npuir-build \
+  --plugin-build /path/to/super-nvascend-mlir-build
 ```
 
 A successful run prints `PASS native C++ pass case:` for `struct`, `direct`, `explicit-block`, `straight-line`, `nccl-scalar`, `control-flow`, and `generated-host`, followed by the diagnostic check. The five straight-line and two NCCL scalar kernels each check 16 outputs and two output guards. Control-flow tests use 4 logical blocks × 8 logical threads, a boundary early return, and loop counts 0 and 5. The generated-host case repeats these checks through ABI-derived launch functions.
@@ -166,12 +166,12 @@ Useful options:
 
 ```bash
 # Compile all cases without executing on an NPU.
-python3 mlir/tests/run_integration.py --npuir-build /data/zgy/npuir-build \
-  --plugin-build /data/zgy/super-nvascend-mlir-build --compile-only
+python3 mlir/tests/run_integration.py --npuir-build /path/to/npuir-build \
+  --plugin-build /path/to/super-nvascend-mlir-build --compile-only
 
 # Run only selected cases; --device applies to straight-line and NCCL scalar hosts.
-python3 mlir/tests/run_integration.py --npuir-build /data/zgy/npuir-build \
-  --plugin-build /data/zgy/super-nvascend-mlir-build \
+python3 mlir/tests/run_integration.py --npuir-build /path/to/npuir-build \
+  --plugin-build /path/to/super-nvascend-mlir-build \
   --cases straight-line nccl-scalar control-flow generated-host diagnostics --device 0
 ```
 

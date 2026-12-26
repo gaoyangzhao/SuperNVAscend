@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import json
+import os
 import shlex
 import shutil
 import subprocess
@@ -51,8 +52,14 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--remote", required=True)
     parser.add_argument("--remote-dir", required=True)
-    parser.add_argument("--npuir-build", type=Path, default=Path("/data/zgy/npuir-build"))
-    parser.add_argument("--plugin-build", type=Path, default=Path("/data/zgy/super-nvascend-mlir-build"))
+    parser.add_argument("--npuir-build", type=Path,
+                        default=os.environ.get("NPUIR_BUILD"))
+    parser.add_argument("--plugin-build", type=Path,
+                        default=os.environ.get("SUPER_NVASCEND_PLUGIN_BUILD"))
+    parser.add_argument("--cmake", type=Path,
+                        default=os.environ.get("CMAKE", "cmake"))
+    parser.add_argument("--cmake-pythonpath",
+                        default=os.environ.get("CMAKE_PYTHONPATH"))
     parser.add_argument("--target", default="Ascend910B3")
     parser.add_argument("--device", type=int)
     parser.add_argument("--clang", type=Path)
@@ -60,6 +67,8 @@ def main():
     clang = args.clang or shutil.which("clang++")
     if not clang:
         parser.error("Clang is required for public API extraction")
+    if not args.npuir_build or not args.plugin_build:
+        parser.error("NPUIR_BUILD and SUPER_NVASCEND_PLUGIN_BUILD must be configured")
     root = Path(__file__).resolve().parent
     library = args.library.resolve()
     spec_path = args.spec.resolve()
@@ -118,16 +127,20 @@ def main():
         copy_tree(library, args.remote, remote_dir + "/upstream")
         checked(["scp", str(backend),
                  args.remote + ":" + shlex.quote(remote_generated + "/host/")])
-        environment = ". /usr/local/Ascend/cann/set_env.sh && export PYTHONPATH=/data/zgy/npuir-build-tools && export PATH=/data/zgy/npuir-build-tools/bin:$PATH"
+        environment = ". /usr/local/Ascend/cann/set_env.sh"
+        if args.cmake_pythonpath:
+            environment += " && export PYTHONPATH=" + shlex.quote(args.cmake_pythonpath)
+        cmake = shlex.quote(str(args.cmake))
+        ctest = shlex.quote(str(args.cmake.with_name("ctest")))
         upstream = remote_dir + "/upstream"
         build = remote_dir + "/cmake-build"
         install = remote_dir + "/install"
         configure = (
-            environment + " && cmake -S " + shlex.quote(upstream) + " -B " + shlex.quote(build) +
+            environment + " && " + cmake + " -S " + shlex.quote(upstream) + " -B " + shlex.quote(build) +
             " -DVECTOR_ADD_USE_ASCEND=ON -DVECTOR_ADD_ASCEND_GENERATED=" + shlex.quote(remote_generated) +
-            " && cmake --build " + shlex.quote(build) + " -j 8" +
-            " && ctest --test-dir " + shlex.quote(build) + " --output-on-failure" +
-            " && cmake --install " + shlex.quote(build) + " --prefix " + shlex.quote(install)
+            " && " + cmake + " --build " + shlex.quote(build) + " -j 8" +
+            " && " + ctest + " --test-dir " + shlex.quote(build) + " --output-on-failure" +
+            " && " + cmake + " --install " + shlex.quote(build) + " --prefix " + shlex.quote(install)
         )
         remote_command(args.remote, configure)
         report["tests"]["original_main"] = "passed"
@@ -158,10 +171,10 @@ def main():
 
         cpu_build = remote_dir + "/cmake-cpu"
         cpu_command = (
-            environment + " && cmake -S " + shlex.quote(upstream) + " -B " + shlex.quote(cpu_build) +
+            environment + " && " + cmake + " -S " + shlex.quote(upstream) + " -B " + shlex.quote(cpu_build) +
             " -DVECTOR_ADD_USE_ASCEND=OFF -DVECTOR_ADD_ENABLE_CUDA=OFF" +
-            " && cmake --build " + shlex.quote(cpu_build) + " -j 8" +
-            " && ctest --test-dir " + shlex.quote(cpu_build) + " --output-on-failure"
+            " && " + cmake + " --build " + shlex.quote(cpu_build) + " -j 8" +
+            " && " + ctest + " --test-dir " + shlex.quote(cpu_build) + " --output-on-failure"
         )
         remote_command(args.remote, cpu_command)
         report["tests"]["original_cpu_backend"] = "passed"

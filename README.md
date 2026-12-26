@@ -65,11 +65,20 @@ Run the native integration checks after building the toolchain and plugin:
 
 ```bash
 python3 mlir/tests/run_integration.py \
-  --npuir-build /data/zgy/npuir-build \
-  --plugin-build /data/zgy/super-nvascend-mlir-build
+  --npuir-build /path/to/npuir-build \
+  --plugin-build /path/to/super-nvascend-mlir-build
 ```
 
 A successful run covers `struct`, `direct`, `explicit-block`, `straight-line`, `nccl-scalar`, `control-flow`, `generated-host`, and the diagnostic checks. Use `--compile-only` to run the pass, BiShengIR backend, and host compiler without allocating an NPU. `--cases` selects individual checks, and `--device` selects the device for the straight-line, NCCL scalar, and control-flow hosts.
+
+Configure the native toolchain through command-line options or environment variables. The examples below use environment variables on the front-end machine; the paths name directories on the remote Ascend host:
+
+```bash
+export NPUIR_BUILD=/path/to/npuir-build
+export SUPER_NVASCEND_PLUGIN_BUILD=/path/to/super-nvascend-mlir-build
+```
+
+For the complete-library driver, the default CMake executable is `cmake` from `PATH`. Use `--cmake /path/to/cmake` or `CMAKE=/path/to/cmake` for a different installation. `CMAKE_PYTHONPATH` or `--cmake-pythonpath` is available for Python-packaged CMake installations.
 
 `nvvm_ascend.py` is the unified command for the native straight-line path. It runs Clang and `opt-14` on the front-end machine, generates a remote build, and can run a supplied host validation program:
 
@@ -79,8 +88,8 @@ A successful run covers `struct`, `direct`, `explicit-block`, `straight-line`, `
   --kernels NcclSumU64Kernel NcclSumF32Kernel \
   --include third_party/nccl \
   --host examples/hivm_nccl_scalar_main.cpp \
-  --remote 10.0.2.202 \
-  --remote-dir /data/zgy/SuperNVAscend/out/native-nccl-cli \
+  --remote <ascend-host> \
+  --remote-dir <remote-output-directory> \
   --run --device 0
 ```
 
@@ -94,8 +103,8 @@ For logical thread/block execution and generated host bindings:
   --kernels ConditionalScaleKernel LoopSumKernel \
   --thread-block --emit-host \
   --host examples/hivm_generated_control_flow_main.cpp \
-  --remote 10.0.2.202 \
-  --remote-dir /data/zgy/SuperNVAscend/out/control-flow-cli \
+  --remote <ascend-host> \
+  --remote-dir <remote-output-directory> \
   --run --device 0
 ```
 
@@ -108,12 +117,12 @@ The repository includes the complete public API and CPU/CUDA sources of [`deepen
 Run the complete migration, original consumer tests, installation, and an independent installed-library consumer with:
 
 ```bash
-./migrate_library.py \
+python migrate_library.py \
   --library third_party/cuda-cmake \
   --spec third_party/cuda-cmake/migration/vector_add.json \
   --output out/cuda_cmake \
-  --remote 10.0.2.202 \
-  --remote-dir /data/zgy/SuperNVAscend/out/cuda-cmake-library
+  --remote <ascend-host> \
+  --remote-dir <remote-library-directory>
 ```
 
 `source_abi.py` uses the Clang AST to recover original parameter names, signedness, and C++ types, including `int N`, while the native pass exports the actual lowered signature. `library_codegen.py` consumes the explicit semantic mapping in the JSON spec to generate buffer ownership, checked copies, launch, synchronization, and exception handling. The mapping describes input/output roles, element counts, and launch geometry; it is not an inference engine for arbitrary host APIs.
@@ -128,8 +137,8 @@ Run the Python lowering path:
 ./npuir_ascend.py \
   examples/nvcc_packed_reduction.cu \
   --output out/npuir_reduction \
-  --remote 10.0.2.202 \
-  --remote-dir /home/zgy/failslow_experiment.VRQ2VB/npuir_reduction
+  --remote <ascend-host> \
+  --remote-dir <remote-project-directory>
 ```
 
 Replace the host and directory for your environment. The generated project contains `frontend/*.ll`, `ir/hivm_reduction.mlir`, the runtime host, a `bishengir-compile` Makefile, and a migration report. Successful remote execution marks the report `verified`.
@@ -201,8 +210,8 @@ Generate, deploy, compile with BiSheng, and run on the Ascend machine:
 ./nvcc_ascend.py \
   examples/nvcc_packed_reduction.cu \
   --output out/nvcc_packed_reduction \
-  --remote 10.0.2.200 \
-  --remote-dir /home/zgy/failslow_experiment.VRQ2VB/nccl_port_nvcc
+  --remote <ascend-host> \
+  --remote-dir <remote-project-directory>
 ```
 
 Replace the SSH host and remote directory with values for your environment. A successful remote build and execution changes `migration_report.json` to `"status": "verified"`.

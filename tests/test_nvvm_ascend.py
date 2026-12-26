@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -16,6 +17,21 @@ OPT = shutil.which("opt-14")
 
 
 class NativePassCommandTests(unittest.TestCase):
+    def test_remote_toolchain_configuration_is_required(self):
+        with tempfile.TemporaryDirectory() as directory:
+            environment = os.environ.copy()
+            environment.pop("NPUIR_BUILD", None)
+            environment.pop("SUPER_NVASCEND_PLUGIN_BUILD", None)
+            result = subprocess.run([
+                sys.executable, str(ROOT / "nvvm_ascend.py"),
+                str(ROOT / "examples" / "nvcc_nccl_scalar.cu"),
+                "--output", str(Path(directory) / "out"),
+                "--kernels", "NcclSumU64Kernel", "--remote", "example.invalid",
+            ], cwd=ROOT, env=environment, text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("NPUIR_BUILD", result.stderr)
+            self.assertIn("SUPER_NVASCEND_PLUGIN_BUILD", result.stderr)
+
     def test_kernel_pipeline(self):
         self.assertEqual(
             kernel_pipeline(["FirstKernel", "SecondKernel"]),

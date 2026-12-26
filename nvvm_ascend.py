@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import json
+import os
 import re
 import shlex
 import shutil
@@ -52,8 +53,10 @@ def main():
                         help="Export ABI JSON and generate typed host launcher bindings")
     parser.add_argument("--clang", type=Path)
     parser.add_argument("--opt", type=Path)
-    parser.add_argument("--npuir-build", type=Path, default=Path("/data/zgy/npuir-build"))
-    parser.add_argument("--plugin-build", type=Path, default=Path("/data/zgy/super-nvascend-mlir-build"))
+    parser.add_argument("--npuir-build", type=Path,
+                        default=os.environ.get("NPUIR_BUILD"))
+    parser.add_argument("--plugin-build", type=Path,
+                        default=os.environ.get("SUPER_NVASCEND_PLUGIN_BUILD"))
     parser.add_argument("--target", default="Ascend910B3")
     parser.add_argument("--remote", help="Ascend host used for MLIR import, compilation, and optional execution")
     parser.add_argument("--remote-dir", default="/tmp/nvvm_ascend")
@@ -77,6 +80,8 @@ def main():
         parser.error("--emit-host currently requires --remote")
     if args.host and not args.host.is_file():
         parser.error("--host source does not exist")
+    if args.remote and (not args.npuir_build or not args.plugin_build):
+        parser.error("remote builds require NPUIR_BUILD and SUPER_NVASCEND_PLUGIN_BUILD, or their command-line options")
 
     clang = args.clang or shutil.which("clang++")
     opt = args.opt or shutil.which("opt-14")
@@ -121,8 +126,8 @@ def main():
         "{{NAME}}": name,
         "{{INPUT_STEM}}": args.input.stem,
         "{{KERNELS}}": ",".join(args.kernels),
-        "{{NPUIR_BUILD}}": str(args.npuir_build),
-        "{{PLUGIN_BUILD}}": str(args.plugin_build),
+        "{{NPUIR_BUILD}}": str(args.npuir_build or ""),
+        "{{PLUGIN_BUILD}}": str(args.plugin_build or ""),
         "{{TARGET}}": args.target,
         "{{KERNEL_MODE}}": "thread-block-kernels" if args.thread_block else "straight-line-kernels",
         "{{ABI_OPTION}}": "abi-output=build/" + name + ".abi.json" if args.emit_host else "",
@@ -150,8 +155,8 @@ def main():
         "source_ast": "frontend/" + args.input.stem + ".ast.json" if source_ast is not None else None,
         "input_sha256": sha(args.input.read_bytes()),
         "llvm_sha256": sha(llvm.read_bytes()),
-        "npuir_build": str(args.npuir_build),
-        "plugin_build": str(args.plugin_build),
+        "npuir_build": str(args.npuir_build or ""),
+        "plugin_build": str(args.plugin_build or ""),
         "host_validation_supplied": bool(args.host),
         "host_validation_program": str(args.host.resolve()) if args.host else None,
         "remote": args.remote,

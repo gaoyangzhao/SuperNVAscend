@@ -68,7 +68,7 @@ For NPU IR changes, also run:
 For the complete small-library target, run the full migration and installation check:
 
 ```bash
-./migrate_library.py \
+python migrate_library.py \
   --library third_party/cuda-cmake \
   --spec third_party/cuda-cmake/migration/vector_add.json \
   --output out/cuda_cmake \
