@@ -141,9 +141,13 @@ python migrate_library.py \
 
 `source_abi.py` uses the Clang AST to recover original parameter names, signedness, and C++ types, including `int N`, while the native pass exports the actual lowered signature. `library_codegen.py` consumes the explicit semantic mapping in the JSON spec to generate buffer ownership, checked copies, launch, synchronization, and exception handling. The mapping describes input/output roles, element counts, and launch geometry; it is not an inference engine for arbitrary host APIs.
 
+The library driver accepts `kernel_sources` and `device_kernels` for multi-file modules, while retaining `kernel_source` and `kernel_name` compatibility for single-source targets. An optional `host_validation` program compiles and executes every selected device kernel before library packaging. The vector-add specification links the original `addKernel` with `migration/link_kernel.cu` and runs both through generated bindings. `migration/bad_vector_add.json` is the negative library-level diagnostic case: it must fail during device compilation and preserve the unsupported operation's original CUDA source location.
+
 The original `src/main.cc` is compiled unchanged. The CMake integration preserves the original `my_cuda_library`, `my_cpu_library`, and `cc_code` target names. The install tree contains `libmy_cuda_library.a`, `libmy_cpu_library.a`, `kernel.o`, and the public headers. The generated runtime caches the device binary and registration for the process lifetime, avoiding duplicate kernel registration, and registers cleanup through `atexit`.
 
-`out/cuda_cmake/library_report.json` records source types, upstream revision, public symbols, artifacts, and test status. `verified` requires the original consumer, API/error tests, CPU comparison, installation, and the independent linked consumer to pass on 910B3. Remote compiler diagnostics are retained in the migration report on failure.
+`out/cuda_cmake/library_report.json` records source types, upstream revision, public symbols, device kernels, source files, structured source locations, artifacts, and test status. `verified` requires the multi-file device-module host check, original consumer, API/error tests, CPU comparison, installation, and the independent linked consumer to pass on 910B3. Both successful and failed library migrations retain native `source_files` and `source_locations`; remote compiler diagnostics are retained in the migration report on failure.
+
+With the positive multi-file library report and the negative source-diagnostic report, **Milestone B is closed** for the explicitly mapped small-library target and supported kernel subset.
 
 Run the Python lowering path:
 
@@ -270,7 +274,7 @@ The NPU IR path was verified with Clang 14, `bishengir-compile 0.1.0`, and Ascen
 - `ConditionalScaleKernel` passed 4 logical blocks × 8 logical threads, including an out-of-range early return. `LoopSumKernel` passed loop counts 0 and 5, exercising scalar CFG block arguments and a backedge.
 - ABI JSON export and generated host bindings were validated on both control-flow kernels through the complete `--thread-block --emit-host --run` command. Bindings-only generation and compilation also passed with `status: built`.
 - Two CUDA translation units were compiled separately, combined with `llvm-link`, compiled into one Ascend module, and executed through generated bindings on 910B3. Both kernels matched the composed numerical result and preserved output guards. The unsupported-division diagnostic recovered its original source line from LLVM debug metadata.
-- The complete `cuda-cmake` vector library passed its unchanged original consumer, API/boundary/error tests, CPU backend comparison, installation, and an independent installed-static-library consumer on 910B3. `library_report.json` is `verified` and both original public function symbols are exported.
+- The complete `cuda-cmake` vector library linked the original `addKernel` and `LibraryLinkKernel` into one two-source Ascend module and passed both generated-binding executions on 910B3. It then passed its unchanged original consumer, API/boundary/error tests, CPU backend comparison, installation, and an independent installed-static-library consumer. `library_report.json` is `verified`, `multi_file_device_module` is `passed`, and both original public function symbols are exported. The negative library migration rejects `LibraryBadDivideKernel` and records `llvm.udiv` at `migration/bad_link_kernel.cu:7:34` in structured `source_locations`.
 
 PTX/Ascend C reference environment: CUDA 12.4.131, CANN 9.0, BiSheng/Clang 15.0.5, and Ascend 910B3 (`dav-c220`).
 
@@ -287,7 +291,7 @@ These timings describe the Ascend launch-and-synchronize path only; they are not
 python -m unittest discover -s tests -v
 ```
 
-The suite covers inline-PTX migration, real nvcc PTX generation, PTX lowering, Clang NVVM/LLVM IR generation, structured HIVM lowering, unsupported-instruction blocking, generated artifacts, native CLI frontend generation, ABI-driven host binding generation, source-level API extraction, library backend generation, multi-file LLVM linking, source-location recovery, and CPU reference execution. GitHub Actions installs Clang and nvcc for the hardware-independent tests. The native C++ pass additionally has an integration runner for reduction, straight-line kernels, the NCCL scalar subset, dynamic memref execution, and diagnostics. BiSheng/BiShengIR compilation and NPU execution require the remote Ascend environment.
+The suite covers inline-PTX migration, real nvcc PTX generation, PTX lowering, Clang NVVM/LLVM IR generation, structured HIVM lowering, unsupported-instruction blocking, generated artifacts, native CLI frontend generation, ABI-driven host binding generation, source-level API extraction, library backend generation, multi-file library specifications, native diagnostic propagation, multi-file LLVM linking, source-location recovery, and CPU reference execution. GitHub Actions installs Clang and nvcc for the hardware-independent tests. The native C++ pass additionally has an integration runner for reduction, straight-line kernels, the NCCL scalar subset, dynamic memref execution, and diagnostics. BiSheng/BiShengIR compilation and NPU execution require the remote Ascend environment.
 
 ## Secondary source-migration utility
 

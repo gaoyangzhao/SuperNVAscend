@@ -7,6 +7,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from library_codegen import generate_library_backend
+from migrate_library import copy_native_metadata, device_layout
 from source_abi import enrich_manifest, named_signature, resolve_kernels
 
 PARAMETERS = [
@@ -80,6 +81,30 @@ class SourceAndLibraryABITests(unittest.TestCase):
         spec["parameters"] = spec["parameters"][:-1]
         with self.assertRaisesRegex(ValueError, "exactly cover the public API"):
             generate_library_backend(spec, signature)
+    def test_multifile_library_layout_and_legacy_compatibility(self):
+        spec = json.loads((ROOT / "third_party" / "cuda-cmake" / "migration" /
+                           "vector_add.json").read_text())
+        sources, kernels = device_layout(spec)
+        self.assertEqual(sources, ["cuda/kernel.cu", "migration/link_kernel.cu"])
+        self.assertEqual(kernels, ["addKernel", "LibraryLinkKernel"])
+        legacy = dict(spec, kernel_source=spec["kernel_sources"][0])
+        for key in ("kernel_sources", "device_kernels", "host_validation"):
+            legacy.pop(key)
+        self.assertEqual(device_layout(legacy), (["cuda/kernel.cu"], ["addKernel"]))
+        invalid = dict(spec, device_kernels=["LibraryLinkKernel"])
+        with self.assertRaisesRegex(ValueError, "must include the public API kernel"):
+            device_layout(invalid)
+
+    def test_library_report_preserves_native_source_diagnostics(self):
+        report = {"source_locations": []}
+        native = {
+            "source_files": [{"path": "kernel.cu", "sha256": "abc"}],
+            "source_locations": [{"kernel": "BadKernel", "operation": "llvm.udiv",
+                                  "file": "bad.cu", "line": 7, "column": 35}],
+        }
+        copy_native_metadata(report, native)
+        self.assertEqual(report["source_files"], native["source_files"])
+        self.assertEqual(report["source_locations"], native["source_locations"])
 
 
 if __name__ == "__main__":

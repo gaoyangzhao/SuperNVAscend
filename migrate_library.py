@@ -45,6 +45,31 @@ def copy_tree(source, remote, destination):
                                             command, result.stdout, result.stderr)
 
 
+def device_layout(spec):
+    sources = spec.get("kernel_sources")
+    if sources is None:
+        sources = [spec.get("kernel_source")]
+    kernels = spec.get("device_kernels")
+    if kernels is None:
+        kernels = [spec.get("kernel_name")]
+    if (not isinstance(sources, list) or not sources
+            or any(not isinstance(source, str) or not source for source in sources)):
+        raise ValueError("kernel_sources must be a non-empty list of source paths")
+    if (not isinstance(kernels, list) or not kernels
+            or any(not isinstance(kernel, str) or not kernel for kernel in kernels)):
+        raise ValueError("device_kernels must be a non-empty list of kernel names")
+    if len(set(sources)) != len(sources) or len(set(kernels)) != len(kernels):
+        raise ValueError("library source paths and device kernels must be unique")
+    if spec.get("kernel_name") not in kernels:
+        raise ValueError("device_kernels must include the public API kernel")
+    return sources, kernels
+
+
+def copy_native_metadata(report, native_report):
+    report["source_files"] = list(native_report.get("source_files", []))
+    report["source_locations"] = list(native_report.get("source_locations", []))
+
+
 def main():
     parser = argparse.ArgumentParser(description="Migrate the complete vector-add library and run its original consumer")
     parser.add_argument("--library", type=Path, required=True)
@@ -75,7 +100,7 @@ def main():
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     report_path = output / "library_report.json"
-    report = {"status": "in_progress", "upstream": {}, "tests": {}}
+    report = {"status": "in_progress", "upstream": {}, "tests": {}, "source_locations": []}
     report_path.write_text(json.dumps(report, indent=2) + "\n")
     try:
         spec = json.loads(spec_path.read_text())
@@ -84,29 +109,45 @@ def main():
             if args.device < 0:
                 raise ValueError("device must be non-negative")
             spec["device"] = args.device
-        kernel_source = library / spec["kernel_source"]
+        source_names, device_kernels = device_layout(spec)
+        kernel_sources = [library / source for source in source_names]
         public_header = library / spec["public_header"]
-        if not kernel_source.is_file() or not public_header.is_file():
-            raise ValueError("upstream kernel or public header is missing")
+        host_validation = library / spec["host_validation"] if spec.get("host_validation") else None
+        if (any(not source.is_file() for source in kernel_sources) or not public_header.is_file()
+                or (host_validation is not None and not host_validation.is_file())):
+            raise ValueError("upstream kernel sources, host validation, or public header are missing")
+        report["device_kernels"] = device_kernels
         remote_dir = args.remote_dir.rstrip("/")
         remote_generated = remote_dir + "/generated"
         native_command = [
-            sys.executable, str(root / "nvvm_ascend.py"), str(kernel_source),
-            "--output", str(output), "--kernels", spec["kernel_name"],
+            sys.executable, str(root / "nvvm_ascend.py"), *(str(source) for source in kernel_sources),
+            "--name", spec.get("module_name", Path(spec.get("binary", "kernel.o")).stem),
+            "--output", str(output), "--kernels", *device_kernels,
             "--thread-block", "--emit-host",
             "--include", str(root / "compat" / "cuda"),
             "--remote", args.remote, "--remote-dir", remote_generated,
             "--npuir-build", str(args.npuir_build),
             "--plugin-build", str(args.plugin_build), "--target", args.target,
         ]
+        if host_validation is not None:
+            native_command.extend(["--host", str(host_validation), "--run",
+                                   "--device", str(spec.get("device", 0))])
         checked(native_command)
         native_report = json.loads((output / "migration_report.json").read_text())
-        if native_report["status"] != "built":
+        copy_native_metadata(report, native_report)
+        expected_status = "verified" if host_validation is not None else "built"
+        if native_report["status"] != expected_status:
             raise ValueError("native library build did not complete")
         report["native_build"] = native_report["status"]
+        if host_validation is not None:
+            report["tests"]["multi_file_device_module" if len(kernel_sources) > 1 else "device_module"] = "passed"
+        abi = json.loads((output / "ir" / "kernel.abi.json").read_text())
+        public_kernel = next((kernel for kernel in abi["kernels"] if kernel["name"] == spec["kernel"]), None)
+        if public_kernel is None:
+            raise ValueError("lowered ABI does not contain the public API kernel")
         report["source_parameters"] = [
             {key: parameter.get(key) for key in ("name", "source_type")}
-            for parameter in json.loads((output / "ir" / "kernel.abi.json").read_text())["kernels"][0]["parameters"]
+            for parameter in public_kernel["parameters"]
             if parameter["kind"] in ("memref", "scalar")
         ]
 
@@ -189,6 +230,13 @@ def main():
         checked(["scp", str(report_path), args.remote + ":" + shlex.quote(remote_dir + "/library_report.json")])
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError, json.JSONDecodeError) as error:
         report["status"] = "failed"
+        native_path = output / "migration_report.json"
+        try:
+            native_failure = json.loads(native_path.read_text())
+        except (OSError, json.JSONDecodeError):
+            pass
+        else:
+            copy_native_metadata(report, native_failure)
         if isinstance(error, subprocess.CalledProcessError) and error.stderr:
             report["diagnostic"] = error.stderr
         report["failure"] = str(error)

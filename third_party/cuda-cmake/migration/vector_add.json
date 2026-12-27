@@ -1,7 +1,10 @@
 {
   "name": "vectorAddCUDA",
   "kernel_name": "addKernel",
-  "kernel_source": "cuda/kernel.cu",
+  "kernel_sources": ["cuda/kernel.cu", "migration/link_kernel.cu"],
+  "device_kernels": ["addKernel", "LibraryLinkKernel"],
+  "host_validation": "migration/hivm_library_main.cpp",
+  "module_name": "kernel",
   "backend_source": "vector_add_backend.cpp",
   "kernel": "_Z9addKernelPKfS0_Pfi",
   "upstream": {

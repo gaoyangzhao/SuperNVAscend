@@ -76,7 +76,7 @@ python migrate_library.py \
   --remote-dir <remote-library-directory>
 ```
 
-The report is `verified` only after the unchanged original consumer, public API/error tests, CPU backend, installation, and an independent installed-library consumer pass. The semantic mapping must exactly cover every public API parameter. Keep the upstream revision and MIT license in the vendored source and [NOTICE](NOTICE).
+The report is `verified` only after the multi-file device-module host check, unchanged original consumer, public API/error tests, CPU backend, installation, and an independent installed-library consumer pass. The semantic mapping must exactly cover every public API parameter. Library-level diagnostic changes must also run `migration/bad_vector_add.json` and verify that `library_report.json` contains `source_locations` with the original kernel, operation, file, line, and column. Keep the upstream revision and MIT license in the vendored source and [NOTICE](NOTICE).
 
 Include the command, CANN version, SoC, correctness result, and any new diagnostics in the pull request. CPU-only checks do not cover BiSheng compilation, address-space correctness, binary loading, or NPU execution.
 
