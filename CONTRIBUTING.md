@@ -7,7 +7,7 @@ Follow the nvcc and Clang installation steps in [README.md](README.md). The Pyth
 Run all hardware-independent checks before submitting a change:
 
 ```bash
-python -m py_compile ascend_migrate.py nvcc_ascend.py npuir_ascend.py nvvm_ascend.py host_codegen.py library_codegen.py source_abi.py source_diagnostics.py migrate_library.py
+python -m py_compile ascend_migrate.py nvcc_ascend.py npuir_ascend.py nvvm_ascend.py host_codegen.py library_codegen.py source_abi.py source_diagnostics.py migrate_library.py migrate_multi_library.py
 python -m unittest discover -s tests -v
 ```
 
@@ -77,6 +77,19 @@ python migrate_library.py \
 ```
 
 The report is `verified` only after the multi-file device-module host check, unchanged original consumer, public API/error tests, CPU backend, installation, and an independent installed-library consumer pass. The semantic mapping must exactly cover every public API parameter. Library-level diagnostic changes must also run `migration/bad_vector_add.json` and verify that `library_report.json` contains `source_locations` with the original kernel, operation, file, line, and column. Keep the upstream revision and MIT license in the vendored source and [NOTICE](NOTICE).
+
+For the bounded multi-source, multi-public-API CUSP target, run:
+
+```bash
+python migrate_multi_library.py \
+  --library third_party/cusp \
+  --spec third_party/cusp/migration/arithmetic.json \
+  --output out/cusp_arithmetic \
+  --remote <ascend-host> \
+  --remote-dir <remote-library-directory>
+```
+
+Its report is `verified` only after the device module, generated free-function QA, four byte-identical original QA executables across float/int16/complex, installation, public and compatibility symbol checks, and the independent free-function/template-class consumer pass. Run the complete target again with `--native-device-calls` when changing device-function lowering. Device-call changes must run `examples/nvcc_device_math.cu` plus `examples/nvcc_device_kernels.cu`, the default-mode `examples/nvcc_bad_device_call.cu` residual-call diagnostic, native-call execution of the same `noinline` helper, and the nested conditional helper case in `examples/nvcc_nested_math.cu` plus `examples/nvcc_nested_kernels.cu`. Recursive call graphs must remain rejected. Three-dimensional ABI changes must run `examples/nvcc_three_d.cu` through both the generated 3D launcher and its 1D compatibility wrapper. Preserve the CUSP revision, selected upstream source/QA/header files, and Apache/LGPL notices under `third_party/cusp`.
 
 Include the command, CANN version, SoC, correctness result, and any new diagnostics in the pull request. CPU-only checks do not cover BiSheng compilation, address-space correctness, binary loading, or NPU execution.
 

@@ -41,3 +41,20 @@ The original license is retained in third_party/cuda-cmake/LICENSE.
 The CMake integration and added validation sources are modifications for the
 Ascend backend. The upstream revision and semantic mapping are recorded in
 third_party/cuda-cmake/migration/vector_add.json.
+
+The bounded arithmetic subset in third_party/cusp is derived from:
+
+  https://github.com/gnuradio/cusp
+  Revision: 057730adea66d5f2099cf8a49b7d72ea70f5db5b
+
+Original source and QA files for add, multiply, divide, and multiply_const are
+retained under third_party/cusp/upstream. The generated target contains twelve
+float, int16, and complex-float kernels with free-function wrappers and
+QA-tested arithmetic template-class compatibility; it is not the complete CUSP
+library. The original arithmetic QA sources are copied byte-identically into
+separate Ascend host test executables.
+The upstream Apache license is retained in third_party/cusp/LICENSE. Original
+per-file notices are preserved, including Copyright 2021 Mark Bauer and
+LGPL-3.0-or-later for add.cu and its float specialization, and Copyright 2021
+Josh Morman, Mark Bauer for multiply_const.cu and its specialization. The LGPL
+license text is retained in third_party/cusp/LGPL-3.0.

@@ -1,0 +1,13 @@
+{
+  "repository": "https://github.com/gnuradio/cusp",
+  "revision": "057730adea66d5f2099cf8a49b7d72ea70f5db5b",
+  "scope": "Arithmetic subset with twelve float/int16/complex kernels, generated free functions, and QA-tested arithmetic template-class compatibility",
+  "excluded": "Non-default streams, types outside the original QA coverage, unrelated CUSP algorithms, and complete CUSP library compatibility",
+  "original_qa": [
+    "upstream/test/qa_add.cu",
+    "upstream/test/qa_multiply.cu",
+    "upstream/test/qa_divide.cu",
+    "upstream/test/qa_multiply_const.cu"
+  ],
+  "license_notes": "Upstream license texts and per-file SPDX notices are preserved, including LGPL-3.0-or-later for add.cu and its specialization."
+}

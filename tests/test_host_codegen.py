@@ -43,6 +43,31 @@ class HostBindingTests(unittest.TestCase):
             self.assertIn("std::uint64_t block_size", header.read_text())
             self.assertIn("static_cast<std::uint64_t>(scale), block, block_size};", source.read_text())
 
+    def test_grid_size_binding_preserves_public_signature(self):
+        manifest = self.manifest("thread_block")
+        manifest["kernels"][0]["parameters"].append(
+            {"name": "gridSize", "kind": "grid_size", "type": "i64"})
+        with tempfile.TemporaryDirectory() as directory:
+            header, source = generate_bindings(manifest, directory)
+            self.assertNotIn("gridSize", header.read_text())
+            self.assertIn("static_cast<std::uint64_t>(scale), block, block_size, grid};",
+                          source.read_text())
+
+    def test_three_d_binding_and_legacy_wrapper(self):
+        manifest = self.manifest("thread_block")
+        for name, kind in (("gridSize", "grid_size"), ("gridSizeY", "grid_size_y"),
+                           ("gridSizeZ", "grid_size_z"), ("blockSizeX", "block_size_x"),
+                           ("blockSizeY", "block_size_y"), ("blockSizeZ", "block_size_z")):
+            manifest["kernels"][0]["parameters"].append({"name": name, "kind": kind, "type": "i64"})
+        with tempfile.TemporaryDirectory() as directory:
+            header, source = generate_bindings(manifest, directory)
+            header_text = header.read_text()
+            source_text = source.read_text()
+            self.assertIn("SuperLaunchExampleKernel3D", header_text)
+            self.assertIn("SuperLaunchExampleKernel(", header_text)
+            self.assertIn("grid_x, grid_y, grid_z, block_x, block_y, block_z", source_text)
+            self.assertIn("return SuperLaunchExampleKernel3D(", source_text)
+
     def test_source_type_preserves_signed_scalar(self):
         manifest = self.manifest()
         manifest["kernels"][0]["parameters"][2]["type"] = "i32"

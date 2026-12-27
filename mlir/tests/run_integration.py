@@ -134,7 +134,28 @@ def main():
             print(result.stdout, end="")
             print(result.stderr, end="")
             raise SystemExit("external declaration did not produce the expected diagnostic")
-        print("PASS native C++ pass diagnostics: unsupported instruction and external declaration")
+        residual = directory / "residual_device_call.mlir"
+        residual.write_text("""module {
+  llvm.func @DeviceNoInline(i64) -> i64
+  llvm.func @BadDeviceCallKernel(%arg0: !llvm.ptr, %arg1: !llvm.ptr, %arg2: i64) {
+    %0 = llvm.getelementptr %arg0[%arg2] : (!llvm.ptr, i64) -> !llvm.ptr, i64
+    %1 = llvm.load %0 : !llvm.ptr -> i64
+    %2 = llvm.call @DeviceNoInline(%1) : (i64) -> i64
+    %3 = llvm.getelementptr %arg1[%arg2] : (!llvm.ptr, i64) -> !llvm.ptr, i64
+    llvm.store %2, %3 : i64, !llvm.ptr
+    llvm.return
+  }
+}
+""")
+        result = subprocess.run([
+            str(opt), str(residual), "--load-pass-plugin=" + str(plugin),
+            '--pass-pipeline=builtin.module(super-nvvm-to-hivm{straight-line-kernels=BadDeviceCallKernel})',
+        ], env=environment, text=True, capture_output=True)
+        if result.returncode == 0 or "device call was not inlined" not in result.stderr:
+            print(result.stdout, end="")
+            print(result.stderr, end="")
+            raise SystemExit("residual device call did not produce the expected diagnostic")
+        print("PASS native C++ pass diagnostics: unsupported instruction, external declaration, and residual call")
 
     with tempfile.TemporaryDirectory() as directory:
         directory = Path(directory)

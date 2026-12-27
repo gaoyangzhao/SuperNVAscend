@@ -59,7 +59,7 @@ The [AscendNPU IR architecture](https://ascendnpu-ir.readthedocs.io/en/latest/so
 
 The current lowering is a structured Python converter that produces real HIVM MLIR. It recognizes the verified reduction CFG, parameter loads, loop phis, packed inline PTX, and output dependencies, and rejects unsupported instructions. Static memref capacities preserve the runtime ABI while `nPacks` remains dynamic. Volatile scalar GM accesses use the verified `disableDCache = 0 : i32` cache-bypass form.
 
-The native C++ MLIR pass in `mlir/NVVMToHIVMPass.cpp` supports both by-value parameter structures and direct `ptr, ptr, i64` parameters for the fixed reduction. The generic lowering handles selected single-block kernels with direct pointers, scalar parameters, one-dimensional `i64` indexing, integer arithmetic, `f32`/`f64` arithmetic, casts, and volatile GM accesses. The `thread-block-kernels` mode additionally supports scalar CFG branches, loop backedges and block arguments, `icmp`, `select`, and the `x` components of `blockIdx`, `blockDim`, and `threadIdx`. `blockIdx.x` is an explicit logical `blockId`; each logical block runs a `scf.for` over its logical threads. Dynamic memrefs use `memref_as_ptr`. See [the native pass build and integration guide](mlir/README.md).
+The native C++ MLIR pass in `mlir/NVVMToHIVMPass.cpp` supports both by-value parameter structures and direct `ptr, ptr, i64` parameters for the fixed reduction. The generic lowering handles selected single-block kernels with direct pointers, scalar parameters, one-dimensional `i64` indexing, integer arithmetic, `f32`/`f64` arithmetic, casts, and volatile GM accesses. The `thread-block-kernels` mode additionally supports scalar CFG branches, loop backedges and block arguments, `icmp`, `select`, and the x/y/z components of `blockIdx`, `blockDim`, `threadIdx`, and `gridDim` through the opt-in `--three-d` mode. `blockIdx.x` is an explicit logical `blockId`; each logical block runs a `scf.for` over its logical threads. Dynamic memrefs use `memref_as_ptr`. See [the native pass build and integration guide](mlir/README.md).
 
 Run the native integration checks after building the toolchain and plugin:
 
@@ -110,6 +110,10 @@ For logical thread/block execution and generated host bindings:
 
 `--emit-host` exports `ir/hivm_control_flow.abi.json` from the lowered signatures and generates `host/super_launcher.h` plus `host/super_launcher.cpp`. The generated API includes `SuperOpen`, `SuperStream`, `SuperClose`, and a typed `SuperLaunch<Kernel>` function for each kernel. Memref arguments become typed device pointers with element counts; the wrappers construct descriptors and launch the requested logical grid. The bindings are compiled even when no validation host is supplied. A validation host is still required for semantic correctness checks and `--run`. The generated launchers cover the selected generic kernels; the fixed reduction host remains handwritten.
 
+A thread-block kernel that reads `gridDim.x` receives an additional internal `grid_size` execution parameter. Its public launcher signature remains unchanged, and the generated binding forwards the requested grid automatically. `GridDimKernel` passed with both grid=4 and grid=2, including output guards.
+
+`--three-d` enables the full logical x/y/z ABI for selected thread-block kernels. The generated host API adds `SuperLaunch<Kernel>3D` with grid and block x/y/z arguments, checks dimension products for overflow, and retains the original 1D launcher as a compatibility wrapper. Linear block/thread IDs are decomposed into three coordinates in the device lowering. `ThreeDKernel` passed a 2×2×2 grid with 2×2×2 blocks and also passed through its 1D wrapper.
+
 For multiple CUDA translation units, pass all sources in one invocation. `--name` selects the module/object name used by the host program:
 
 ```bash
@@ -122,7 +126,7 @@ For multiple CUDA translation units, pass all sources in one invocation. `--name
   --run --device 0
 ```
 
-Each source is compiled with `-gline-tables-only`, then combined with `llvm-link` before opaque-pointer normalization and one MLIR import. The report records every source hash, frontend command, the link command, and final object hash. On failure, remote diagnostics are retained; when debug metadata is available, `source_locations` maps unsupported instructions back to the original CUDA file and line. For example, the deliberately unsupported division in `examples/nvcc_bad_instruction.cu` is reported at `examples/nvcc_bad_instruction.cu:8:34` with its kernel and `llvm.udiv` operation.
+Each source is compiled with `-gline-tables-only`, then combined with `llvm-link`. By default, LLVM inlines eligible direct device-function calls, internalizes non-entry symbols, and removes unused definitions before the single MLIR import. `--native-device-calls` instead preserves direct callees, recursively collects them in topological order, and lowers scalar helpers with branches and nested calls to `func.func` plus `func.call`; direct `noinline` helpers are supported. Recursive call graphs, indirect calls, pointer/aggregate helper signatures, and calls between selected kernels remain unsupported. The report records every source hash, frontend command, link command, device-call lowering method, and final object hash. On failure, remote diagnostics are retained; when debug metadata is available, `source_locations` maps unsupported instructions and residual calls back to the original CUDA file and line. The default inline mode still rejects the residual `noinline` call at `examples/nvcc_bad_device_call.cu:11:25`, while native-call mode compiles and executes it successfully. `NestedCallKernel` verified nested `noinline` calls with conditional helper CFG on 910B3.
 
 ## Complete small-library migration
 
@@ -148,6 +152,29 @@ The original `src/main.cc` is compiled unchanged. The CMake integration preserve
 `out/cuda_cmake/library_report.json` records source types, upstream revision, public symbols, device kernels, source files, structured source locations, artifacts, and test status. `verified` requires the multi-file device-module host check, original consumer, API/error tests, CPU comparison, installation, and the independent linked consumer to pass on 910B3. Both successful and failed library migrations retain native `source_files` and `source_locations`; remote compiler diagnostics are retained in the migration report on failure.
 
 With the positive multi-file library report and the negative source-diagnostic report, **Milestone B is closed** for the explicitly mapped small-library target and supported kernel subset.
+
+## Multi-API CUSP arithmetic subset
+
+The second library target is a bounded arithmetic subset of [`gnuradio/cusp`](https://github.com/gnuradio/cusp), pinned to `057730adea66d5f2099cf8a49b7d72ea70f5db5b` under `third_party/cusp`. Seven CUDA translation units provide twelve kernels covering float, `int16_t`, and interleaved `std::complex<float>` arithmetic. The generated free-function API contains `cuspAddFloat`, `cuspMultiplyFloat`, `cuspDivideFloat`, and `cuspMultiplyConstFloat`. Compatibility headers also provide the original `cusp::kernel`, `cusp::add<T>`, `cusp::multiply<T>`, `cusp::divide<T>`, and `cusp::multiply_const<T>` interfaces for the three QA-tested types. Multi-input class launches execute a sequence of two-input NPU kernels on the default stream; nonzero CUDA streams and unrelated CUSP algorithms remain unsupported.
+
+Run the seven-source migration, generated public API checks, four original QA executables, installation, and independent installed-library consumer with:
+
+```bash
+python migrate_multi_library.py \
+  --library third_party/cusp \
+  --spec third_party/cusp/migration/arithmetic.json \
+  --output out/cusp_arithmetic \
+  --remote <ascend-host> \
+  --remote-dir <remote-library-directory>
+```
+
+Add `--native-device-calls` to compile the CUSP complex helpers as native `func.call` operations instead of inlining them. Both modes have passed the complete CUSP validation on 910B3.
+
+`migrate_multi_library.py` expands the `apis` specification through the common backend generator, creates the CMake/install project, checks every public and compatibility symbol, and records source types and artifacts in `library_report.json`. The four files under `upstream/test` are copied byte-identically to separate host test targets; only the filename extension changes. A small test registration header supplies the original `TEST/EXPECT_EQ/EXPECT_NEAR` macros, so the QA sources themselves are unmodified. `original_qa_unmodified_sources: passed` covers all four original test executables and all three data types. The install consumer also exercises the original template-class API through the installed compatibility headers.
+
+`validation/qa_arithmetic.cpp` separately checks the generated free-function API with the original float sizes plus zero/one/boundary sizes and negative-size diagnostics. Original source files for the selected kernels, their QA and headers, revision, Apache/LGPL notices, and specialization boundaries are retained under `third_party/cusp`.
+
+The bounded CUSP arithmetic work, original QA compatibility, direct scalar native calls, nested helper CFG, and logical 3D coordinates are verified. Milestone C remains open for native multi-block scheduling, indirect/recursive calls, and cross-thread synchronization, warp, shared-memory, and atomic semantics.
 
 Run the Python lowering path:
 
@@ -274,7 +301,12 @@ The NPU IR path was verified with Clang 14, `bishengir-compile 0.1.0`, and Ascen
 - `ConditionalScaleKernel` passed 4 logical blocks × 8 logical threads, including an out-of-range early return. `LoopSumKernel` passed loop counts 0 and 5, exercising scalar CFG block arguments and a backedge.
 - ABI JSON export and generated host bindings were validated on both control-flow kernels through the complete `--thread-block --emit-host --run` command. Bindings-only generation and compilation also passed with `status: built`.
 - Two CUDA translation units were compiled separately, combined with `llvm-link`, compiled into one Ascend module, and executed through generated bindings on 910B3. Both kernels matched the composed numerical result and preserved output guards. The unsupported-division diagnostic recovered its original source line from LLVM debug metadata.
+- Two additional translation units exercised cross-file direct `__device__` calls through `DeviceCallF32Kernel` and `DeviceCallI32Kernel`; all outputs and guards passed on 910B3 in both inline and native-call modes. A direct `noinline` helper also passed in native-call mode, while the default inline mode retains the expected `llvm.call` diagnostic at `examples/nvcc_bad_device_call.cu:11:25`.
+- `GridDimKernel` passed dynamic grid=4 and grid=2 runs with output guards, validating the internal `grid_size` ABI and integer-to-floating-point cast lowering.
+- `NestedCallKernel` passed nested direct `noinline` helper calls with conditional multi-block helper CFG on 910B3. A recursive helper graph was rejected with a source-located diagnostic.
+- `ThreeDKernel` passed 2×2×2 grid and block coordinates across all x/y/z builtins, plus the generated 1D compatibility wrapper. Dimension-product overflow checks are included in the generated 3D launcher.
 - The complete `cuda-cmake` vector library linked the original `addKernel` and `LibraryLinkKernel` into one two-source Ascend module and passed both generated-binding executions on 910B3. It then passed its unchanged original consumer, API/boundary/error tests, CPU backend comparison, installation, and an independent installed-static-library consumer. `library_report.json` is `verified`, `multi_file_device_module` is `passed`, and both original public function symbols are exported. The negative library migration rejects `LibraryBadDivideKernel` and records `llvm.udiv` at `migration/bad_link_kernel.cu:7:34` in structured `source_locations`.
+- The bounded CUSP arithmetic subset linked seven CUDA sources and twelve kernels. All four original QA source files passed byte-identical separate test executables for float, `int16_t`, and `std::complex<float>`, in both inline and native-call modes. The four generated public APIs also passed boundary and negative-size checks. `libcusp_arithmetic.a`, `cusp_arithmetic.o`, free-function headers, and arithmetic template compatibility headers were installed; all required symbols were exported, and the independent free-function/template-class consumer passed. The inline and native CUSP `library_report.json` results are `verified`.
 
 PTX/Ascend C reference environment: CUDA 12.4.131, CANN 9.0, BiSheng/Clang 15.0.5, and Ascend 910B3 (`dav-c220`).
 
@@ -291,7 +323,7 @@ These timings describe the Ascend launch-and-synchronize path only; they are not
 python -m unittest discover -s tests -v
 ```
 
-The suite covers inline-PTX migration, real nvcc PTX generation, PTX lowering, Clang NVVM/LLVM IR generation, structured HIVM lowering, unsupported-instruction blocking, generated artifacts, native CLI frontend generation, ABI-driven host binding generation, source-level API extraction, library backend generation, multi-file library specifications, native diagnostic propagation, multi-file LLVM linking, source-location recovery, and CPU reference execution. GitHub Actions installs Clang and nvcc for the hardware-independent tests. The native C++ pass additionally has an integration runner for reduction, straight-line kernels, the NCCL scalar subset, dynamic memref execution, and diagnostics. BiSheng/BiShengIR compilation and NPU execution require the remote Ascend environment.
+The suite covers inline-PTX migration, real nvcc PTX generation, PTX lowering, Clang NVVM/LLVM IR generation, structured HIVM lowering, unsupported-instruction blocking, generated artifacts, native CLI frontend generation, ABI-driven host binding generation, source-level API extraction, library backend generation, multi-file and multi-API library specifications, native diagnostic propagation, cross-TU device-call inlining, nested native-call frontend generation, residual `noinline` calls, and 3D launcher generation, multi-source CUSP frontend generation and unmodified original QA syntax checks, multi-API CMake/install generation, upstream revision/license checks, multi-file LLVM linking, source-location recovery, and CPU reference execution. GitHub Actions installs Clang and nvcc for the hardware-independent tests. The native C++ pass additionally has an integration runner for reduction, straight-line kernels, the NCCL scalar subset, dynamic memref execution, and diagnostics. BiSheng/BiShengIR compilation and NPU execution require the remote Ascend environment.
 
 ## Secondary source-migration utility
 
@@ -309,10 +341,10 @@ Use `nvcc_ascend.py` for the nvcc-front-end/BiSheng-back-end pipeline, `npuir_as
 
 - The reduction host harness and parameter layout remain specific to `PackedReductionKernel`. Selected generic kernels can export ABI JSON and typed host bindings. The native path uses the Clang AST to preserve source parameter names and signedness for direct pointer/scalar kernels. Aggregate/by-value structures and arbitrary host API inference remain unsupported; the complete small-library path uses an explicit semantic mapping.
 - PTX support is limited to the instruction classes listed above.
-- The Python NPU IR lowering accepts only the verified reduction CFG. The native straight-line mode requires one basic block. Thread-block mode supports scalar `br`/`cond_br` CFG, block arguments, integer comparisons, and select. Multi-file linking is implemented, but general device-function linking and calls remain unsupported. Switch/indirect branches, structure parameters in the generic path, pointer-valued block arguments, and general pointer manipulation are rejected.
+- The Python NPU IR lowering accepts only the verified reduction CFG. The native straight-line mode requires one basic block. Thread-block mode supports scalar `br`/`cond_br` CFG, block arguments, integer comparisons, and select. Direct device functions can be inlined or lowered as native scalar `func.call` operations with conditional CFG, nested callees, and direct `noinline` helpers. Recursive call graphs, indirect calls, pointer/aggregate helper signatures, and calls between selected kernels are rejected. Switch/indirect branches, structure parameters in the generic path, pointer-valued block arguments, and general pointer manipulation are rejected.
 - Integer and `f32` kernels have been executed on hardware. `f64` arithmetic lowering exists but has not been validated on hardware.
-- The explicit logical `blockId` fallback is implemented and verified. Native multi-block `get_block_idx` mapping remains under investigation. Logical threads execute sequentially within each block; cross-thread synchronization and the associated CUDA memory semantics are not implemented.
-- Only the `x` components of `blockIdx`, `blockDim`, and `threadIdx` are mapped. `gridDim`, `y`/`z` dimensions, warp collectives, shared memory, atomics, general inline PTX import, and full CUDA memory ordering require additional implementations.
+- The explicit logical `blockId` fallback is implemented and verified. A direct `hivm.hir.get_block_idx` experiment still produced only the first block's outputs under both per-block launches and a single grid launch, so native multi-block scheduling is not claimed as solved. Logical threads execute sequentially within each block; cross-thread synchronization and the associated CUDA memory semantics are not implemented.
+- `blockIdx`, `blockDim`, `threadIdx`, and `gridDim` support x/y/z through the opt-in `--three-d` ABI; `gridDim.x` also has a lightweight one-argument form. The generated 3D launcher and 1D compatibility wrapper are verified. Warp collectives, shared memory, atomics, general inline PTX import, and full CUDA memory ordering require additional implementations.
 - The examples use linear 64-bit or 32-bit storage and do not implement ND/NZ tensor-layout conversion. The vendored NCCL scalar subset is not the complete NCCL device library.
 - Only Ascend 910B3 has been executed on hardware. Other SoC mappings require independent validation.
 
@@ -320,4 +352,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for development and validation guidelines
 
 ## License and notices
 
-Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE). NVIDIA and Huawei copyright notices are retained in the derived example sources.
+Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE). NVIDIA, Huawei, cuda-cmake, CUSP, and per-file upstream notices are retained in the relevant source and third-party directories, including the documented CUSP LGPL exception.

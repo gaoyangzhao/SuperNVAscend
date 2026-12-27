@@ -6,6 +6,8 @@ NAME := {{NAME}}
 KERNELS := {{KERNELS}}
 KERNEL_MODE := {{KERNEL_MODE}}
 ABI_OPTION := {{ABI_OPTION}}
+NATIVE_CALLS := {{NATIVE_CALLS}}
+THREE_D := {{THREE_D}}
 BUILD := build
 LLVM_INPUT := frontend/{{INPUT_STEM}}.ll
 LLVM_MLIR := $(BUILD)/$(NAME).llvm.mlir
@@ -29,7 +31,7 @@ $(LLVM_MLIR): $(LLVM_INPUT) | $(BUILD)
 $(HIVM_MLIR): $(LLVM_MLIR) | $(BUILD)
 	$(NPUIR_BUILD)/bin/bishengir-opt $< \
 	  --load-pass-plugin=$(PLUGIN_BUILD)/SuperNVAscendPass.so \
-	  --pass-pipeline='builtin.module(super-nvvm-to-hivm{$(KERNEL_MODE)=$(KERNELS) $(ABI_OPTION)})' \
+	  --pass-pipeline='builtin.module(super-nvvm-to-hivm{$(KERNEL_MODE)=$(KERNELS) $(NATIVE_CALLS) $(THREE_D) $(ABI_OPTION)})' \
 	  -o $@
 
 $(OBJECT): $(HIVM_MLIR)

@@ -80,9 +80,12 @@ mlir::LogicalResult appendKernelABI(mlir::ModuleOp module, llvm::StringRef name,
   if (!function)
     return module.emitError("could not recover lowered kernel signature: " + name);
   auto inputs = function.getFunctionType().getInputs();
-  unsigned executionParameters = threadBlock ? 2 : 1;
-  if (inputs.size() < executionParameters ||
-      inputs.size() - executionParameters != accesses.size())
+  if (inputs.size() < accesses.size())
+    return function.emitError("lowered signature has fewer inputs than the original arguments");
+  unsigned executionParameters = inputs.size() - accesses.size();
+  bool hasGridSize = threadBlock && executionParameters == 3;
+  bool has3D = threadBlock && executionParameters == 8;
+  if (executionParameters != (threadBlock ? 2u : 1u) && !hasGridSize && !has3D)
     return function.emitError("lowered signature does not match the original arguments");
 
   KernelABI kernel;
@@ -104,9 +107,22 @@ mlir::LogicalResult appendKernelABI(mlir::ModuleOp module, llvm::StringRef name,
         parameter.type = scalarType(type);
       }
     } else {
-      bool blockSize = threadBlock && index == inputs.size() - 1;
-      parameter.name = blockSize ? "blockSize" : "blockId";
-      parameter.kind = blockSize ? "block_size" : "block_id";
+      unsigned executionIndex = index - accesses.size();
+      if (has3D) {
+        static const char *names[] = {"blockId", "blockSize", "gridSize", "gridSizeY",
+                                      "gridSizeZ", "blockSizeX", "blockSizeY", "blockSizeZ"};
+        static const char *kinds[] = {"block_id", "block_size", "grid_size", "grid_size_y",
+                                      "grid_size_z", "block_size_x", "block_size_y", "block_size_z"};
+        parameter.name = names[executionIndex];
+        parameter.kind = kinds[executionIndex];
+      } else if (threadBlock && executionIndex == 2) {
+        parameter.name = "gridSize";
+        parameter.kind = "grid_size";
+      } else {
+        bool blockSize = threadBlock && executionIndex == 1;
+        parameter.name = blockSize ? "blockSize" : "blockId";
+        parameter.kind = blockSize ? "block_size" : "block_id";
+      }
       parameter.type = scalarType(type);
     }
     if (parameter.type.empty())

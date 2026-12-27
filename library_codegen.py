@@ -35,6 +35,32 @@ def validate_spec(spec):
         raise ValueError("block_size must be a positive integer")
 
 
+def api_specs(spec):
+    if not isinstance(spec, dict):
+        raise ValueError("library migration spec must be a JSON object")
+    if "apis" not in spec:
+        validate_spec(spec)
+        return [spec]
+    declarations = spec["apis"]
+    if not isinstance(declarations, list) or not declarations:
+        raise ValueError("apis must be a non-empty list of public API mappings")
+    common = {key: value for key, value in spec.items() if key != "apis"}
+    result = []
+    for declaration in declarations:
+        if not isinstance(declaration, dict):
+            raise ValueError("each public API mapping must be an object")
+        merged = dict(common)
+        merged.update(declaration)
+        merged.setdefault("backend_source", declaration.get("name", "") + "_backend.cpp")
+        validate_spec(merged)
+        result.append(merged)
+    names = [api["name"] for api in result]
+    backends = [api.get("backend_source") for api in result]
+    if len(set(names)) != len(names) or len(set(backends)) != len(backends):
+        raise ValueError("public API names and backend sources must be unique")
+    return result
+
+
 def pointer_base(source_type):
     if "*" not in source_type:
         raise ValueError("mapped buffer type is not a pointer: " + source_type)

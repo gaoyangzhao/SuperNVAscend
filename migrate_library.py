@@ -60,7 +60,11 @@ def device_layout(spec):
         raise ValueError("device_kernels must be a non-empty list of kernel names")
     if len(set(sources)) != len(sources) or len(set(kernels)) != len(kernels):
         raise ValueError("library source paths and device kernels must be unique")
-    if spec.get("kernel_name") not in kernels:
+    if "apis" in spec:
+        for api in spec["apis"]:
+            if api.get("kernel_name") not in kernels:
+                raise ValueError("device_kernels must include every public API kernel")
+    elif spec.get("kernel_name") not in kernels:
         raise ValueError("device_kernels must include the public API kernel")
     return sources, kernels
 

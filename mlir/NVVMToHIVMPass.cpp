@@ -1,4 +1,5 @@
 #include "ExplicitBlock.h"
+#include "DeviceFunction.h"
 #include "KernelABI.h"
 #include "StraightLine.h"
 
@@ -13,7 +14,10 @@
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassRegistry.h"
 #include "mlir/Tools/Plugins/PassPlugin.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
+#include <functional>
 
 namespace {
 using mlir::Block;
@@ -308,6 +312,16 @@ public:
       llvm::cl::desc("Comma-separated kernels using logical thread-block lowering"),
       llvm::cl::init("")};
 
+  Pass::Option<bool> nativeDeviceCalls{
+      *this, "native-device-calls",
+      llvm::cl::desc("Lower direct scalar device functions to native func.call"),
+      llvm::cl::init(false)};
+
+  Pass::Option<std::string> threeDKernels{
+      *this, "three-d-kernels",
+      llvm::cl::desc("Comma-separated thread-block kernels with 3D grid/block ABI"),
+      llvm::cl::init("")};
+
   Pass::Option<std::string> abiOutput{
       *this, "abi-output",
       llvm::cl::desc("Write JSON ABI metadata for selected generic kernels"),
@@ -320,6 +334,15 @@ public:
         .split(straightLineNames, ',', -1, false);
     llvm::StringRef(threadBlockKernels.getValue())
         .split(threadBlockNames, ',', -1, false);
+    llvm::SmallVector<llvm::StringRef> threeDNames;
+    llvm::StringRef(threeDKernels.getValue()).split(threeDNames, ',', -1, false);
+    for (llvm::StringRef name : threeDNames) {
+      if (!llvm::is_contained(threadBlockNames, name)) {
+        getOperation().emitError("3D kernel must also use thread-block mode: " + name);
+        signalPassFailure();
+        return;
+      }
+    }
     for (llvm::StringRef name : threadBlockNames) {
       if (llvm::is_contained(straightLineNames, name)) {
         getOperation().emitError("kernel selected for two execution modes: " + name);
@@ -330,6 +353,77 @@ public:
     bool loweredBuiltins = false;
     bool succeeded = true;
     llvm::SmallVector<KernelABI> kernelABIs;
+    if (nativeDeviceCalls) {
+      llvm::DenseMap<llvm::StringRef, mlir::LLVM::LLVMFuncOp> definitions;
+      getOperation().walk([&](mlir::LLVM::LLVMFuncOp function) {
+        definitions[function.getName()] = function;
+      });
+      llvm::DenseSet<llvm::StringRef> visited;
+      llvm::DenseSet<llvm::StringRef> active;
+      llvm::SmallVector<mlir::LLVM::LLVMFuncOp> helpers;
+      std::function<bool(mlir::LLVM::LLVMFuncOp)> collect =
+          [&](mlir::LLVM::LLVMFuncOp function) -> bool {
+        for (Block &block : function.getBody()) {
+          for (Operation &operation : block) {
+            auto call = mlir::dyn_cast<mlir::LLVM::CallOp>(&operation);
+            if (!call)
+              continue;
+            auto callee = call.getCallee();
+            if (!callee) {
+              call.emitError("kernel ") << function.getName()
+                                        << ": indirect native device calls are unsupported";
+              return false;
+            }
+            auto target = definitions.find(*callee);
+            if (target == definitions.end()) {
+              call.emitError("kernel ") << function.getName()
+                                        << ": native device callee has no definition: " << *callee;
+              return false;
+            }
+            if (llvm::is_contained(threadBlockNames, *callee) ||
+                llvm::is_contained(straightLineNames, *callee)) {
+              call.emitError("kernel ") << function.getName()
+                                        << ": calls between selected kernels are unsupported";
+              return false;
+            }
+            if (active.contains(*callee)) {
+              call.emitError("kernel ") << function.getName()
+                                        << ": recursive native device call graph is unsupported: " << *callee;
+              return false;
+            }
+            if (visited.contains(*callee))
+              continue;
+            active.insert(*callee);
+            if (!collect(target->second))
+              return false;
+            active.erase(*callee);
+            visited.insert(*callee);
+            helpers.push_back(target->second);
+          }
+        }
+        return true;
+      };
+      for (llvm::StringRef name : straightLineNames) {
+        auto function = definitions.find(name);
+        if (function != definitions.end() && !collect(function->second)) {
+          signalPassFailure();
+          return;
+        }
+      }
+      for (llvm::StringRef name : threadBlockNames) {
+        auto function = definitions.find(name);
+        if (function != definitions.end() && !collect(function->second)) {
+          signalPassFailure();
+          return;
+        }
+      }
+      for (mlir::LLVM::LLVMFuncOp helper : helpers) {
+        if (mlir::failed(lowerScalarDeviceFunction(helper))) {
+          signalPassFailure();
+          return;
+        }
+      }
+    }
     getOperation().walk([&](mlir::LLVM::LLVMFuncOp function) {
       if (function.getName() == "BlockAdd") {
         if (!matchExplicitBlockAdd(function)) {
@@ -356,7 +450,8 @@ public:
         auto accesses = captureKernelAccesses(function);
         getOperation()->setAttr("memref.memref_as_ptr",
                                 mlir::UnitAttr::get(&getContext()));
-        if (mlir::failed(lowerThreadBlockKernel(function)) ||
+        bool threeD = llvm::is_contained(threeDNames, function.getName());
+        if (mlir::failed(lowerThreadBlockKernel(function, nativeDeviceCalls, threeD)) ||
             mlir::failed(appendKernelABI(getOperation(), name, true, accesses,
                                          kernelABIs))) {
           signalPassFailure();
@@ -371,7 +466,7 @@ public:
         auto accesses = captureKernelAccesses(function);
         getOperation()->setAttr("memref.memref_as_ptr",
                                 mlir::UnitAttr::get(&getContext()));
-        if (mlir::failed(lowerStraightLineKernel(function)) ||
+        if (mlir::failed(lowerStraightLineKernel(function, nativeDeviceCalls)) ||
             mlir::failed(appendKernelABI(getOperation(), name, false, accesses,
                                          kernelABIs))) {
           signalPassFailure();

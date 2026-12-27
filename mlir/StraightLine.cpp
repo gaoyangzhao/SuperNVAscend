@@ -18,17 +18,30 @@ struct LoweredPointer {
 
 class KernelLowering {
 public:
-  KernelLowering(mlir::LLVM::LLVMFuncOp function, bool threadBlock)
+  KernelLowering(mlir::LLVM::LLVMFuncOp function, bool threadBlock,
+                 bool nativeDeviceCalls = false, bool threeD = false)
       : function(function), builder(function), location(function.getLoc()),
         originalEntry(function.getBody().empty() ? nullptr
                                                  : &function.getBody().front()),
-        threadBlock(threadBlock) {}
+        threadBlock(threadBlock), nativeDeviceCalls(nativeDeviceCalls),
+        threeD(threeD) {}
 
   mlir::LogicalResult run() {
     if (function.getBody().empty())
       return function.emitError("selected kernel requires a non-empty body");
     if (!threadBlock && function.getBody().getBlocks().size() != 1)
       return function.emitError("straight-line lowering requires one basic block");
+    for (mlir::Block &block : function.getBody()) {
+      for (mlir::Operation &operation : block) {
+        auto address = mlir::dyn_cast<mlir::LLVM::AddressOfOp>(&operation);
+        if (address && address.getGlobalName() == "gridDim")
+          usesGridDim = true;
+      }
+    }
+    if (usesGridDim && !threadBlock)
+      return function.emitError("gridDim requires the thread-block execution mode");
+    if (threeD && !threadBlock)
+      return function.emitError("three-dimensional lowering requires thread-block mode");
 
     llvm::SmallVector<mlir::Type> inputTypes;
     llvm::DenseMap<unsigned, mlir::Type> elementTypes;
@@ -71,6 +84,12 @@ public:
     inputTypes.push_back(builder.getI64Type());
     if (threadBlock)
       inputTypes.push_back(builder.getI64Type());
+    if (threeD) {
+      for (unsigned index = 0; index < 6; ++index)
+        inputTypes.push_back(builder.getI64Type());
+    } else if (usesGridDim) {
+      inputTypes.push_back(builder.getI64Type());
+    }
 
     lowered = builder.create<mlir::func::FuncOp>(
         location, function.getName(),
@@ -85,6 +104,17 @@ public:
     blockId = entry->getArgument(originalEntry->getNumArguments());
     if (threadBlock)
       blockSize = entry->getArgument(originalEntry->getNumArguments() + 1);
+    if (threeD) {
+      unsigned first = originalEntry->getNumArguments() + 2;
+      gridSize = entry->getArgument(first);
+      gridSizeY = entry->getArgument(first + 1);
+      gridSizeZ = entry->getArgument(first + 2);
+      blockSizeX = entry->getArgument(first + 3);
+      blockSizeY = entry->getArgument(first + 4);
+      blockSizeZ = entry->getArgument(first + 5);
+    } else if (usesGridDim) {
+      gridSize = entry->getArgument(originalEntry->getNumArguments() + (threadBlock ? 2 : 1));
+    }
 
     for (mlir::BlockArgument argument : originalEntry->getArguments()) {
       mlir::Value replacement = entry->getArgument(argument.getArgNumber());
@@ -229,6 +259,10 @@ private:
     else if (mlir::isa<mlir::LLVM::MulOp, mlir::LLVM::FMulOp>(&operation))
       result = integer ? builder.create<mlir::arith::MulIOp>(location, left, right).getResult()
                        : builder.create<mlir::arith::MulFOp>(location, left, right).getResult();
+    else if (floating && mlir::isa<mlir::LLVM::FDivOp>(&operation))
+      result = builder.create<mlir::arith::DivFOp>(location, left, right);
+    else if (integer && mlir::isa<mlir::LLVM::SDivOp>(&operation))
+      result = builder.create<mlir::arith::DivSIOp>(location, left, right);
     else if (integer && mlir::isa<mlir::LLVM::AndOp>(&operation))
       result = builder.create<mlir::arith::AndIOp>(location, left, right);
     else if (integer && mlir::isa<mlir::LLVM::OrOp>(&operation))
@@ -248,6 +282,18 @@ private:
     if (mlir::failed(scalar(operation.getOperand(0), input, operation)))
       return mlir::failure();
     mlir::Type resultType = operation.getResult(0).getType();
+    if (mlir::isa<mlir::LLVM::UIToFPOp, mlir::LLVM::SIToFPOp>(&operation)) {
+      if (!input.getType().isSignlessInteger() ||
+          !(resultType.isF32() || resultType.isF64()))
+        return fail(operation, "integer-to-floating-point cast has invalid types");
+      mlir::Value result;
+      if (mlir::isa<mlir::LLVM::UIToFPOp>(&operation))
+        result = builder.create<mlir::arith::UIToFPOp>(location, resultType, input);
+      else
+        result = builder.create<mlir::arith::SIToFPOp>(location, resultType, input);
+      scalars[operation.getResult(0)] = result;
+      return mlir::success();
+    }
     if (!input.getType().isSignlessInteger() || !resultType.isSignlessInteger())
       return fail(operation, "only integer casts are supported");
     mlir::Value result;
@@ -350,6 +396,35 @@ private:
     return mlir::success();
   }
 
+  mlir::Value builtinValue(llvm::StringRef name, unsigned component) {
+    if (!threeD) {
+      if (name == "blockIdx") return blockId;
+      if (name == "blockDim") return blockSize;
+      if (name == "threadIdx") return threadId;
+      return gridSize;
+    }
+    if (name == "blockDim") {
+      if (component == 0) return blockSizeX;
+      if (component == 1) return blockSizeY;
+      return blockSizeZ;
+    }
+    if (name == "gridDim") {
+      if (component == 0) return gridSize;
+      if (component == 1) return gridSizeY;
+      return gridSizeZ;
+    }
+    mlir::Value linear = name == "blockIdx" ? blockId : threadId;
+    mlir::Value x = name == "blockIdx" ? gridSize : blockSizeX;
+    mlir::Value y = name == "blockIdx" ? gridSizeY : blockSizeY;
+    if (component == 0)
+      return builder.create<mlir::arith::RemUIOp>(location, linear, x);
+    mlir::Value quotient = builder.create<mlir::arith::DivUIOp>(location, linear, x);
+    if (component == 1)
+      return builder.create<mlir::arith::RemUIOp>(location, quotient, y);
+    mlir::Value plane = builder.create<mlir::arith::MulIOp>(location, x, y);
+    return builder.create<mlir::arith::DivUIOp>(location, linear, plane);
+  }
+
   mlir::LogicalResult lowerOperation(mlir::Operation &operation) {
     if (auto constant = mlir::dyn_cast<mlir::LLVM::ConstantOp>(&operation)) {
       if (!isScalar(constant.getType()))
@@ -363,7 +438,8 @@ private:
     }
     if (auto address = mlir::dyn_cast<mlir::LLVM::AddressOfOp>(&operation)) {
       llvm::StringRef name = address.getGlobalName();
-      if (name != "blockIdx" && name != "blockDim" && name != "threadIdx")
+      if (name != "blockIdx" && name != "blockDim" && name != "threadIdx" &&
+          name != "gridDim")
         return fail(operation, "unsupported placeholder global");
       builtinAddresses[address.getResult()] = name;
       return mlir::success();
@@ -377,17 +453,21 @@ private:
     }
     if (auto load = mlir::dyn_cast<mlir::LLVM::LoadOp>(&operation)) {
       auto builtin = builtinAddresses.find(load.getOperand());
-      if (builtin != builtinAddresses.end()) {
-        if (!load.getType().isSignlessInteger(32))
-          return fail(operation, "only the x dimension is supported");
-        mlir::Value source = builtin->second == "blockIdx" ? blockId : blockSize;
-        if (builtin->second == "threadIdx") {
-          if (!threadBlock)
-            return fail(operation, "threadIdx requires the thread-block execution mode");
-          source = threadId;
+      auto component = builtinComponents.find(load.getOperand());
+      if (builtin != builtinAddresses.end() || component != builtinComponents.end()) {
+        llvm::StringRef name;
+        unsigned dimension = 0;
+        if (builtin != builtinAddresses.end()) {
+          name = builtin->second;
+        } else {
+          name = component->second.first;
+          dimension = component->second.second;
         }
+        if (!load.getType().isSignlessInteger(32))
+          return fail(operation, "CUDA builtin components must be i32");
+        mlir::Value source = builtinValue(name, dimension);
         if (!source)
-          return fail(operation, "blockDim requires the thread-block execution mode");
+          return fail(operation, "CUDA builtin requires the thread-block execution mode");
         scalars[load.getResult()] = builder.create<mlir::arith::TruncIOp>(
             location, builder.getI32Type(), source);
         return mlir::success();
@@ -406,6 +486,17 @@ private:
       return mlir::success();
     }
     if (auto gep = mlir::dyn_cast<mlir::LLVM::GEPOp>(&operation)) {
+      auto builtin = builtinAddresses.find(gep.getOperand(0));
+      if (builtin != builtinAddresses.end()) {
+        auto indices = gep.getRawConstantIndices();
+        if (indices.size() != 2 || indices[1] < 0 || indices[1] > 2)
+          return fail(operation, "unsupported CUDA builtin component GEP");
+        unsigned component = static_cast<unsigned>(indices[1]);
+        if (component != 0 && !threeD)
+          return fail(operation, "CUDA builtin y/z components require three-dimensional mode");
+        builtinComponents[gep.getResult()] = {builtin->second, component};
+        return mlir::success();
+      }
       LoweredPointer base;
       mlir::Value offset;
       if (gep.getNumOperands() != 2 ||
@@ -433,11 +524,12 @@ private:
     }
     if (mlir::isa<mlir::LLVM::AddOp, mlir::LLVM::SubOp, mlir::LLVM::MulOp,
                   mlir::LLVM::FAddOp, mlir::LLVM::FSubOp, mlir::LLVM::FMulOp,
-                  mlir::LLVM::AndOp, mlir::LLVM::OrOp, mlir::LLVM::XOrOp,
-                  mlir::LLVM::ShlOp>(&operation))
+                  mlir::LLVM::FDivOp, mlir::LLVM::SDivOp, mlir::LLVM::AndOp,
+                  mlir::LLVM::OrOp, mlir::LLVM::XOrOp, mlir::LLVM::ShlOp>(&operation))
       return binary(operation);
     if (mlir::isa<mlir::LLVM::ZExtOp, mlir::LLVM::SExtOp,
-                  mlir::LLVM::TruncOp>(&operation))
+                  mlir::LLVM::TruncOp, mlir::LLVM::UIToFPOp,
+                  mlir::LLVM::SIToFPOp>(&operation))
       return cast(operation);
     if (auto comparison = mlir::dyn_cast<mlir::LLVM::ICmpOp>(&operation))
       return compare(comparison);
@@ -468,6 +560,25 @@ private:
         builder.create<mlir::func::ReturnOp>(location);
       return mlir::success();
     }
+    if (auto call = mlir::dyn_cast<mlir::LLVM::CallOp>(&operation)) {
+      if (!nativeDeviceCalls)
+        return fail(operation, "device call was not inlined; indirect, recursive, and noinline calls are unsupported");
+      auto callee = call.getCallee();
+      if (!callee)
+        return fail(operation, "indirect native device calls are unsupported");
+      llvm::SmallVector<mlir::Value> operands;
+      for (mlir::Value operand : call.getOperands()) {
+        mlir::Value mapped;
+        if (mlir::failed(scalar(operand, mapped, operation)))
+          return mlir::failure();
+        operands.push_back(mapped);
+      }
+      auto loweredCall = builder.create<mlir::func::CallOp>(
+          location, *callee, call->getResultTypes(), operands);
+      for (unsigned index = 0; index < call->getNumResults(); ++index)
+        scalars[call->getResult(index)] = loweredCall->getResult(index);
+      return mlir::success();
+    }
     return fail(operation, "unsupported LLVM kernel instruction");
   }
 
@@ -476,6 +587,9 @@ private:
   mlir::Location location;
   mlir::Block *originalEntry;
   bool threadBlock;
+  bool nativeDeviceCalls;
+  bool threeD;
+  bool usesGridDim = false;
   mlir::func::FuncOp lowered;
   mlir::scf::ForOp threadLoop;
   mlir::Block *returnBlock = nullptr;
@@ -483,18 +597,27 @@ private:
   mlir::Value zero;
   mlir::Value blockId;
   mlir::Value blockSize;
+  mlir::Value gridSize;
+  mlir::Value gridSizeY;
+  mlir::Value gridSizeZ;
+  mlir::Value blockSizeX;
+  mlir::Value blockSizeY;
+  mlir::Value blockSizeZ;
   mlir::Value threadId;
   llvm::DenseMap<mlir::Value, mlir::Value> scalars;
   llvm::DenseMap<mlir::Value, LoweredPointer> pointers;
   llvm::DenseMap<mlir::Value, llvm::StringRef> builtinAddresses;
+  llvm::DenseMap<mlir::Value, std::pair<llvm::StringRef, unsigned>> builtinComponents;
   llvm::DenseMap<mlir::Block *, mlir::Block *> blocks;
 };
 } // namespace
 
-mlir::LogicalResult lowerStraightLineKernel(mlir::LLVM::LLVMFuncOp function) {
-  return KernelLowering(function, false).run();
+mlir::LogicalResult lowerStraightLineKernel(mlir::LLVM::LLVMFuncOp function,
+                                             bool nativeDeviceCalls) {
+  return KernelLowering(function, false, nativeDeviceCalls).run();
 }
 
-mlir::LogicalResult lowerThreadBlockKernel(mlir::LLVM::LLVMFuncOp function) {
-  return KernelLowering(function, true).run();
+mlir::LogicalResult lowerThreadBlockKernel(mlir::LLVM::LLVMFuncOp function,
+                                            bool nativeDeviceCalls, bool threeD) {
+  return KernelLowering(function, true, nativeDeviceCalls, threeD).run();
 }

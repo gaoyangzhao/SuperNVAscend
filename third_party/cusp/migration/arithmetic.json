@@ -1,0 +1,108 @@
+{
+  "target_library": "cusp_arithmetic",
+  "module_name": "cusp_arithmetic",
+  "binary": "cusp_arithmetic.o",
+  "kernel_sources": [
+    "migration/add_float.cu",
+    "migration/multiply_float.cu",
+    "migration/divide_float.cu",
+    "migration/multiply_const_float.cu",
+    "migration/int16.cu",
+    "migration/arithmetic_helpers.cu",
+    "migration/complex_float.cu"
+  ],
+  "device_kernels": [
+    "CuspAddFloatKernel",
+    "CuspMultiplyFloatKernel",
+    "CuspDivideFloatKernel",
+    "CuspMultiplyConstFloatKernel",
+    "CuspAddInt16Kernel",
+    "CuspMultiplyInt16Kernel",
+    "CuspDivideInt16Kernel",
+    "CuspMultiplyConstInt16Kernel",
+    "CuspAddComplexFloatKernel",
+    "CuspMultiplyComplexFloatKernel",
+    "CuspDivideComplexFloatKernel",
+    "CuspMultiplyConstComplexFloatKernel"
+  ],
+  "host_validation": "validation/hivm_cusp_main.cpp",
+  "public_header": "include/cusp_arithmetic.h",
+  "qa_source": "validation/qa_arithmetic.cpp",
+  "install_consumer": "validation/install_consumer.cpp",
+  "qa_report_name": "cusp_original_qa_float_port",
+  "compat_dir": "compat",
+  "extra_host_sources": ["runtime/cusp_runtime.cpp"],
+  "required_symbol_fragments": [
+    " cudaMalloc(",
+    " cudaMemcpy(",
+    "cusp::detail::binary_launch(",
+    "cusp::detail::multiply_const_launch("
+  ],
+  "original_qa_sources": [
+    "upstream/test/qa_add.cu",
+    "upstream/test/qa_multiply.cu",
+    "upstream/test/qa_divide.cu",
+    "upstream/test/qa_multiply_const.cu"
+  ],
+  "original_qa_main": "validation/original_qa_main.cpp",
+  "upstream": {
+    "repository": "https://github.com/gnuradio/cusp",
+    "revision": "057730adea66d5f2099cf8a49b7d72ea70f5db5b",
+    "scope": "Bounded arithmetic subset with float/int16/complex kernels, original QA sources, and arithmetic template-class compatibility; unrelated CUSP algorithms excluded"
+  },
+  "device": 0,
+  "grid": "(N + 255) / 256",
+  "block_size": 256,
+  "zero_parameter": "N",
+  "non_negative": ["N"],
+  "apis": [
+    {
+      "name": "cuspAddFloat",
+      "kernel_name": "CuspAddFloatKernel",
+      "kernel": "CuspAddFloatKernel",
+      "backend_source": "cusp_add_backend.cpp",
+      "parameters": [
+        {"name": "A", "role": "input", "count": "N"},
+        {"name": "B", "role": "input", "count": "N"},
+        {"name": "C", "role": "output", "count": "N"},
+        {"name": "N", "role": "scalar"}
+      ]
+    },
+    {
+      "name": "cuspMultiplyFloat",
+      "kernel_name": "CuspMultiplyFloatKernel",
+      "kernel": "CuspMultiplyFloatKernel",
+      "backend_source": "cusp_multiply_backend.cpp",
+      "parameters": [
+        {"name": "A", "role": "input", "count": "N"},
+        {"name": "B", "role": "input", "count": "N"},
+        {"name": "C", "role": "output", "count": "N"},
+        {"name": "N", "role": "scalar"}
+      ]
+    },
+    {
+      "name": "cuspDivideFloat",
+      "kernel_name": "CuspDivideFloatKernel",
+      "kernel": "CuspDivideFloatKernel",
+      "backend_source": "cusp_divide_backend.cpp",
+      "parameters": [
+        {"name": "A", "role": "input", "count": "N"},
+        {"name": "B", "role": "input", "count": "N"},
+        {"name": "C", "role": "output", "count": "N"},
+        {"name": "N", "role": "scalar"}
+      ]
+    },
+    {
+      "name": "cuspMultiplyConstFloat",
+      "kernel_name": "CuspMultiplyConstFloatKernel",
+      "kernel": "CuspMultiplyConstFloatKernel",
+      "backend_source": "cusp_multiply_const_backend.cpp",
+      "parameters": [
+        {"name": "A", "role": "input", "count": "N"},
+        {"name": "C", "role": "output", "count": "N"},
+        {"name": "k", "role": "scalar"},
+        {"name": "N", "role": "scalar"}
+      ]
+    }
+  ]
+}

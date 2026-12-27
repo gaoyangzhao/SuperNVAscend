@@ -29,6 +29,12 @@ def validate_kernel(kernel):
     if not isinstance(parameters, list):
         raise ValueError("kernel parameters must be a list")
     execution_count = 2 if execution == "thread_block" else 1
+    if (execution == "thread_block" and len(parameters) >= 3 and
+            parameters[-1].get("kind") == "grid_size"):
+        execution_count = 3
+    if (execution == "thread_block" and len(parameters) >= 8 and
+            parameters[-1].get("kind") == "block_size_z"):
+        execution_count = 8
     if len(parameters) < execution_count:
         raise ValueError("missing logical block parameters")
     for parameter in parameters:
@@ -43,7 +49,12 @@ def validate_kernel(kernel):
         if parameter.get("kind") == "memref" and parameter.get(
                 "access", "read_write") not in ("read_only", "write_only", "read_write"):
             raise ValueError("unsupported memref access attribute")
-    expected = ["block_id", "block_size"][:execution_count]
+    expected = ["block_id", "block_size"][:2 if execution == "thread_block" else 1]
+    if execution_count == 8:
+        expected = ["block_id", "block_size", "grid_size", "grid_size_y", "grid_size_z",
+                    "block_size_x", "block_size_y", "block_size_z"]
+    elif execution_count == 3:
+        expected.append("grid_size")
     if [parameter.get("kind") for parameter in parameters[-execution_count:]] != expected:
         raise ValueError("execution parameters must follow the original kernel arguments")
     for parameter in parameters[:-execution_count]:
@@ -136,6 +147,14 @@ def generate_bindings(manifest, output_directory):
         "SuperDynamicMemref descriptor(const void* pointer, std::uint64_t size)",
         "{",
         "    return {const_cast<void*>(pointer), const_cast<void*>(pointer), 0, size, 1};",
+        "}",
+        "",
+        "bool multiply_dimension(std::uint64_t left, std::uint64_t right, std::uint64_t& result)",
+        "{",
+        "    if (left != 0 && right > ~0ULL / left)",
+        "        return false;",
+        "    result = left * right;",
+        "    return true;",
         "}",
         "",
         "SuperContext* shared_context = nullptr;",
@@ -256,8 +275,17 @@ def generate_bindings(manifest, output_directory):
     for kernel in kernels:
         name, execution = kernel["name"], kernel["execution"]
         data, execution_parameters = validate_kernel(kernel)
+        three_d = any(parameter["kind"] == "block_size_z" for parameter in execution_parameters)
         arguments = signature(kernel, data)
         declaration = "int SuperLaunch" + name + "(\n    " + ",\n    ".join(arguments) + ")"
+        implementation_declaration = declaration
+        if three_d:
+            dimensions = ["std::uint64_t grid_x", "std::uint64_t grid_y", "std::uint64_t grid_z",
+                          "std::uint64_t block_x", "std::uint64_t block_y", "std::uint64_t block_z"]
+            implementation_declaration = "int SuperLaunch" + name + "3D(\n    " + ",\n    ".join(
+                arguments[:-2] + dimensions) + ")"
+            header.append(implementation_declaration + ";")
+            header.append("")
         header.append(declaration + ";")
         header.append("")
         source.append("struct alignas(16) SuperParam" + name + " {")
@@ -267,16 +295,30 @@ def generate_bindings(manifest, output_directory):
             else:
                 type_name = SCALAR_TYPES[parameter["type"]]
             source.append("    " + type_name + " " + parameter["name"] + ";")
-        source.extend(["};", "", declaration, "{"])
-        source.extend([
-            "    if (!context || grid > 0xffffffffULL)",
-            "        return 1;",
-        ])
-        if execution == "thread_block":
+        source.extend(["};", "", implementation_declaration, "{"])
+        if three_d:
             source.extend([
-                "    if (block_size == 0 || block_size > 0xffffffffULL)",
+                "    if (!context || grid_x == 0 || grid_y == 0 || grid_z == 0 ||",
+                "        block_x == 0 || block_y == 0 || block_z == 0)",
+                "        return 1;",
+                "    std::uint64_t grid_xy, grid, block_xy, block_size;",
+                "    if (!multiply_dimension(grid_x, grid_y, grid_xy) ||",
+                "        !multiply_dimension(grid_xy, grid_z, grid) ||",
+                "        !multiply_dimension(block_x, block_y, block_xy) ||",
+                "        !multiply_dimension(block_xy, block_z, block_size) ||",
+                "        grid > 0xffffffffULL || block_size > 0xffffffffULL)",
                 "        return 1;",
             ])
+        else:
+            source.extend([
+                "    if (!context || grid > 0xffffffffULL)",
+                "        return 1;",
+            ])
+            if execution == "thread_block":
+                source.extend([
+                    "    if (block_size == 0 || block_size > 0xffffffffULL)",
+                    "        return 1;",
+                ])
         source.append("    for (std::uint64_t block = 0; block < grid; ++block) {")
         initializers = []
         for parameter in data:
@@ -287,7 +329,17 @@ def generate_bindings(manifest, output_directory):
                 initializers.append("static_cast<" + SCALAR_TYPES[parameter["type"]] + ">(" +
                                     parameter["name"] + ")")
         for parameter in execution_parameters:
-            initializers.append("block_size" if parameter["kind"] == "block_size" else "block")
+            kind = parameter["kind"]
+            if kind == "block_size":
+                initializers.append("block_size")
+            elif kind == "grid_size":
+                initializers.append("grid_x" if three_d else "grid")
+            elif kind in ("grid_size_y", "grid_size_z", "block_size_x", "block_size_y", "block_size_z"):
+                initializers.append({"grid_size_y": "grid_y", "grid_size_z": "grid_z",
+                                     "block_size_x": "block_x", "block_size_y": "block_y",
+                                     "block_size_z": "block_z"}[kind])
+            else:
+                initializers.append("block")
         source.append("        SuperParam" + name + " param{" + ", ".join(initializers) + "};")
         source.extend([
             "        auto status = rtKernelLaunch(\"" + name + "\", 1, &param, sizeof(param),",
@@ -299,6 +351,20 @@ def generate_bindings(manifest, output_directory):
             "}",
             "",
         ])
+        if three_d:
+            forwarded = ["context"]
+            for parameter in data:
+                forwarded.append(parameter["name"])
+                if parameter["kind"] == "memref":
+                    forwarded.append(parameter["name"] + "_count")
+            forwarded += ["grid", "1", "1", "block_size", "1", "1"]
+            source.extend([
+                declaration,
+                "{",
+                "    return SuperLaunch" + name + "3D(" + ", ".join(forwarded) + ");",
+                "}",
+                "",
+            ])
 
     output_directory = Path(output_directory)
     output_directory.mkdir(parents=True, exist_ok=True)

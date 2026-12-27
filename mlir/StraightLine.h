@@ -3,5 +3,8 @@
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Support/LogicalResult.h"
 
-mlir::LogicalResult lowerStraightLineKernel(mlir::LLVM::LLVMFuncOp function);
-mlir::LogicalResult lowerThreadBlockKernel(mlir::LLVM::LLVMFuncOp function);
+mlir::LogicalResult lowerStraightLineKernel(mlir::LLVM::LLVMFuncOp function,
+                                             bool nativeDeviceCalls = false);
+mlir::LogicalResult lowerThreadBlockKernel(mlir::LLVM::LLVMFuncOp function,
+                                            bool nativeDeviceCalls = false,
+                                            bool threeD = false);
