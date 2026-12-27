@@ -80,7 +80,7 @@ export SUPER_NVASCEND_PLUGIN_BUILD=/path/to/super-nvascend-mlir-build
 
 For the complete-library driver, the default CMake executable is `cmake` from `PATH`. Use `--cmake /path/to/cmake` or `CMAKE=/path/to/cmake` for a different installation. `CMAKE_PYTHONPATH` or `--cmake-pythonpath` is available for Python-packaged CMake installations.
 
-`nvvm_ascend.py` is the unified command for the native straight-line path. It runs Clang and `opt-14` on the front-end machine, generates a remote build, and can run a supplied host validation program:
+`nvvm_ascend.py` is the unified command for the native generic-kernel path. It accepts one or more CUDA source files, runs Clang and `llvm-link` on the front-end machine, generates a remote build, and can run a supplied host validation program:
 
 ```bash
 ./nvvm_ascend.py examples/nvcc_nccl_scalar.cu \
@@ -109,6 +109,20 @@ For logical thread/block execution and generated host bindings:
 ```
 
 `--emit-host` exports `ir/hivm_control_flow.abi.json` from the lowered signatures and generates `host/super_launcher.h` plus `host/super_launcher.cpp`. The generated API includes `SuperOpen`, `SuperStream`, `SuperClose`, and a typed `SuperLaunch<Kernel>` function for each kernel. Memref arguments become typed device pointers with element counts; the wrappers construct descriptors and launch the requested logical grid. The bindings are compiled even when no validation host is supplied. A validation host is still required for semantic correctness checks and `--run`. The generated launchers cover the selected generic kernels; the fixed reduction host remains handwritten.
+
+For multiple CUDA translation units, pass all sources in one invocation. `--name` selects the module/object name used by the host program:
+
+```bash
+./nvvm_ascend.py \
+  examples/nvcc_multifile_left.cu examples/nvcc_multifile_right.cu \
+  --name hivm_multifile --output out/multifile \
+  --kernels LeftKernel RightKernel --thread-block --emit-host \
+  --host examples/hivm_multifile_main.cpp \
+  --remote <ascend-host> --remote-dir <remote-output-directory> \
+  --run --device 0
+```
+
+Each source is compiled with `-gline-tables-only`, then combined with `llvm-link` before opaque-pointer normalization and one MLIR import. The report records every source hash, frontend command, the link command, and final object hash. On failure, remote diagnostics are retained; when debug metadata is available, `source_locations` maps unsupported instructions back to the original CUDA file and line. For example, the deliberately unsupported division in `examples/nvcc_bad_instruction.cu` is reported at `examples/nvcc_bad_instruction.cu:8:34` with its kernel and `llvm.udiv` operation.
 
 ## Complete small-library migration
 
@@ -164,7 +178,7 @@ Two-component vector accesses are lowered to two scalar 64-bit accesses. Unsuppo
 - Linux x86_64.
 - Python 3.9 or later.
 - Conda for the project-local nvcc installation.
-- Clang with NVPTX support for the NPU IR path (`clang` on Ubuntu 22.04 is verified), plus `opt-14` for the native C++ pass input.
+- Clang with NVPTX support for the NPU IR path (`clang` on Ubuntu 22.04 is verified), plus `opt-14` and `llvm-link-14` for the native C++ pass input.
 - GNU Make and a C++17 compiler for CPU checks.
 
 ### Ascend machine
@@ -192,7 +206,7 @@ conda create --prefix "$PWD/.nvcc" \
 
 The `.nvcc` directory is excluded from Git. An existing nvcc can be selected with `--nvcc /path/to/nvcc`.
 
-For the NPU IR path on Ubuntu 22.04, install the verified Clang front end with `sudo apt-get install clang`, or select another NVPTX-capable binary with `--clang`.
+For the NPU IR path on Ubuntu 22.04, install the verified Clang front end with `sudo apt-get install clang llvm-14`, or select another NVPTX-capable binary with `--clang`.
 
 ## Run the nvcc → PTX → BiSheng pipeline
 
@@ -255,6 +269,7 @@ The NPU IR path was verified with Clang 14, `bishengir-compile 0.1.0`, and Ascen
 - The NCCL-derived scalar `NcclSumU64Kernel` and `NcclSumF32Kernel` passed the same style of NPU validation. The unified `nvvm_ascend.py` command also completed remote compilation and execution with `status: verified`.
 - `ConditionalScaleKernel` passed 4 logical blocks × 8 logical threads, including an out-of-range early return. `LoopSumKernel` passed loop counts 0 and 5, exercising scalar CFG block arguments and a backedge.
 - ABI JSON export and generated host bindings were validated on both control-flow kernels through the complete `--thread-block --emit-host --run` command. Bindings-only generation and compilation also passed with `status: built`.
+- Two CUDA translation units were compiled separately, combined with `llvm-link`, compiled into one Ascend module, and executed through generated bindings on 910B3. Both kernels matched the composed numerical result and preserved output guards. The unsupported-division diagnostic recovered its original source line from LLVM debug metadata.
 - The complete `cuda-cmake` vector library passed its unchanged original consumer, API/boundary/error tests, CPU backend comparison, installation, and an independent installed-static-library consumer on 910B3. `library_report.json` is `verified` and both original public function symbols are exported.
 
 PTX/Ascend C reference environment: CUDA 12.4.131, CANN 9.0, BiSheng/Clang 15.0.5, and Ascend 910B3 (`dav-c220`).
@@ -272,7 +287,7 @@ These timings describe the Ascend launch-and-synchronize path only; they are not
 python -m unittest discover -s tests -v
 ```
 
-The suite covers inline-PTX migration, real nvcc PTX generation, PTX lowering, Clang NVVM/LLVM IR generation, structured HIVM lowering, unsupported-instruction blocking, generated artifacts, native CLI frontend generation, ABI-driven host binding generation, source-level API extraction, library backend generation, and CPU reference execution. GitHub Actions installs Clang and nvcc for the hardware-independent tests. The native C++ pass additionally has an integration runner for reduction, straight-line kernels, the NCCL scalar subset, dynamic memref execution, and diagnostics. BiSheng/BiShengIR compilation and NPU execution require the remote Ascend environment.
+The suite covers inline-PTX migration, real nvcc PTX generation, PTX lowering, Clang NVVM/LLVM IR generation, structured HIVM lowering, unsupported-instruction blocking, generated artifacts, native CLI frontend generation, ABI-driven host binding generation, source-level API extraction, library backend generation, multi-file LLVM linking, source-location recovery, and CPU reference execution. GitHub Actions installs Clang and nvcc for the hardware-independent tests. The native C++ pass additionally has an integration runner for reduction, straight-line kernels, the NCCL scalar subset, dynamic memref execution, and diagnostics. BiSheng/BiShengIR compilation and NPU execution require the remote Ascend environment.
 
 ## Secondary source-migration utility
 
@@ -290,7 +305,7 @@ Use `nvcc_ascend.py` for the nvcc-front-end/BiSheng-back-end pipeline, `npuir_as
 
 - The reduction host harness and parameter layout remain specific to `PackedReductionKernel`. Selected generic kernels can export ABI JSON and typed host bindings. The native path uses the Clang AST to preserve source parameter names and signedness for direct pointer/scalar kernels. Aggregate/by-value structures and arbitrary host API inference remain unsupported; the complete small-library path uses an explicit semantic mapping.
 - PTX support is limited to the instruction classes listed above.
-- The Python NPU IR lowering accepts only the verified reduction CFG. The native straight-line mode requires one basic block. Thread-block mode supports scalar `br`/`cond_br` CFG, block arguments, integer comparisons, and select. Switch/indirect branches, structure parameters in the generic path, pointer-valued block arguments, general pointer manipulation, and calls remain unsupported.
+- The Python NPU IR lowering accepts only the verified reduction CFG. The native straight-line mode requires one basic block. Thread-block mode supports scalar `br`/`cond_br` CFG, block arguments, integer comparisons, and select. Multi-file linking is implemented, but general device-function linking and calls remain unsupported. Switch/indirect branches, structure parameters in the generic path, pointer-valued block arguments, and general pointer manipulation are rejected.
 - Integer and `f32` kernels have been executed on hardware. `f64` arithmetic lowering exists but has not been validated on hardware.
 - The explicit logical `blockId` fallback is implemented and verified. Native multi-block `get_block_idx` mapping remains under investigation. Logical threads execute sequentially within each block; cross-thread synchronization and the associated CUDA memory semantics are not implemented.
 - Only the `x` components of `blockIdx`, `blockDim`, and `threadIdx` are mapped. `gridDim`, `y`/`z` dimensions, warp collectives, shared memory, atomics, general inline PTX import, and full CUDA memory ordering require additional implementations.

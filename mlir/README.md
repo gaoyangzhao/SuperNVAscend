@@ -92,7 +92,7 @@ Use `--pass-pipeline` because individual command-line pass options are construct
 --pass-pipeline="builtin.module(super-nvvm-to-hivm{straight-line-kernels=NcclSumU64Kernel,NcclSumF32Kernel})"
 ```
 
-The default straight-line list covers the five kernels in `examples/nvcc_straight_line.cu`. The NCCL scalar example uses the custom list above. `nvvm_ascend.py` wraps Clang, `opt-14`, MLIR import, this pass, remote BiShengIR compilation, and an optional host validation program. Its `--thread-block` option selects `thread-block-kernels`, and `--emit-host` adds `abi-output` before generating host bindings.
+The default straight-line list covers the five kernels in `examples/nvcc_straight_line.cu`. The NCCL scalar example uses the custom list above. `nvvm_ascend.py` wraps Clang, `llvm-link-14`, `opt-14`, MLIR import, this pass, remote BiShengIR compilation, and an optional host validation program. Its `--thread-block` option selects `thread-block-kernels`, and `--emit-host` adds `abi-output` before generating host bindings.
 
 A thread-block invocation with ABI export is:
 
@@ -149,6 +149,12 @@ It generates `super_launcher.h` and `super_launcher.cpp` with runtime initializa
 NVVM integer types are signless, but the native CLI uses the Clang AST to recover original parameter names and source types for direct pointer/scalar kernels. For example, the real `addKernel` parameter `int N` remains `int` in the generated public launcher while its lowered field uses the matching fixed-width storage type. Aggregate/by-value structures are not supported by this generator.
 
 The generated runtime caches one binary/device pair for the process lifetime and reuses its kernel registration. `SuperClose` leaves that shared registration alive; cleanup is registered with `atexit` after successful initialization. A process that needs a different binary or device must use a separate process in the current implementation. File-open and incompatible-context failures produce explicit diagnostics.
+
+## Multi-file input and source diagnostics
+
+`nvvm_ascend.py` accepts multiple CUDA inputs. It compiles each with Clang `-gline-tables-only`, combines them with `llvm-link` on the front-end machine, normalizes opaque pointers, and imports the linked LLVM module remotely. Use `--name` to set the module and object name, and `--llvm-link` to select the linker. All source hashes and commands are recorded in the migration report.
+
+Pass diagnostics include the kernel name and unsupported operation. `source_diagnostics.py` uses linked LLVM `!dbg`, `DILocation`, and `DIFile` metadata to recover original source locations when available. If debug metadata is missing, no source location is invented. The real `examples/nvcc_bad_instruction.cu` failure is recovered at line 8, column 34.
 
 ## Integration checks
 

@@ -7,7 +7,7 @@ Follow the nvcc and Clang installation steps in [README.md](README.md). The Pyth
 Run all hardware-independent checks before submitting a change:
 
 ```bash
-python -m py_compile ascend_migrate.py nvcc_ascend.py npuir_ascend.py nvvm_ascend.py host_codegen.py library_codegen.py source_abi.py migrate_library.py
+python -m py_compile ascend_migrate.py nvcc_ascend.py npuir_ascend.py nvvm_ascend.py host_codegen.py library_codegen.py source_abi.py source_diagnostics.py migrate_library.py
 python -m unittest discover -s tests -v
 ```
 
@@ -41,7 +41,7 @@ python3 mlir/tests/run_integration.py \
   --plugin-build <plugin-build-directory>
 ```
 
-The expected results are `PASS native C++ pass case:` for `struct`, `direct`, `explicit-block`, `straight-line`, `nccl-scalar`, `control-flow`, and `generated-host`, followed by the diagnostic check. Use `--compile-only` when no device is available; report that separately from NPU execution. ABI changes must exercise the real `abi-output` manifest and compile and execute the generated host bindings, not only compare generated text.
+The expected results are `PASS native C++ pass case:` for `struct`, `direct`, `explicit-block`, `straight-line`, `nccl-scalar`, `control-flow`, and `generated-host`, followed by the diagnostic check. Use `--compile-only` when no device is available; report that separately from NPU execution. ABI changes must exercise the real `abi-output` manifest and compile and execute the generated host bindings, not only compare generated text. Multi-file changes must run a real two-source build on the target NPU. Diagnostic changes must run `examples/nvcc_bad_instruction.cu` and check that the failure report recovers its original source location from LLVM debug metadata.
 
 ## Ascend validation
 

@@ -150,7 +150,7 @@ private:
 
   mlir::LogicalResult fail(mlir::Operation &operation,
                            const llvm::Twine &message) {
-    return operation.emitError(message);
+    return operation.emitError("kernel ") << function.getName() << ": " << message;
   }
 
   mlir::LogicalResult createMappedBlocks() {

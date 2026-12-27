@@ -13,6 +13,7 @@ from ascend_migrate import sha
 from host_codegen import generate_bindings
 from nvcc_ascend import deploy
 from source_abi import enrich_manifest, resolve_kernels
+from source_diagnostics import locate_diagnostics
 
 
 def kernel_pipeline(kernels, thread_block=False, abi_output=None):
@@ -42,7 +43,8 @@ def run_checked(command):
 def main():
     parser = argparse.ArgumentParser(
         description="Compile selected CUDA kernels through the native C++ NVVM-to-HIVM pass")
-    parser.add_argument("input", type=Path)
+    parser.add_argument("inputs", type=Path, nargs="+")
+    parser.add_argument("--name", help="Output module name; defaults to the first input stem")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--kernels", nargs="+", required=True)
     parser.add_argument("--include", type=Path, action="append", default=[])
@@ -53,6 +55,7 @@ def main():
                         help="Export ABI JSON and generate typed host launcher bindings")
     parser.add_argument("--clang", type=Path)
     parser.add_argument("--opt", type=Path)
+    parser.add_argument("--llvm-link", type=Path)
     parser.add_argument("--npuir-build", type=Path,
                         default=os.environ.get("NPUIR_BUILD"))
     parser.add_argument("--plugin-build", type=Path,
@@ -64,12 +67,15 @@ def main():
     parser.add_argument("--run", action="store_true", help="Run the supplied host program after a remote build")
     args = parser.parse_args()
 
-    if not args.input.is_file():
-        parser.error("input CUDA source does not exist")
+    inputs = [path.resolve() for path in args.inputs]
+    if any(not path.is_file() for path in inputs):
+        parser.error("every input CUDA source must exist")
+    if any(re.fullmatch(r"[A-Za-z_]\w*", path.stem) is None for path in inputs):
+        parser.error("input filename stems must be C++ identifiers")
+    if len({path.stem for path in inputs}) != len(inputs):
+        parser.error("input filename stems must be unique")
     if not args.kernels or any(re.fullmatch(r"[A-Za-z_]\w*", name) is None for name in args.kernels):
         parser.error("every kernel must be a C++ identifier")
-    if re.fullmatch(r"[A-Za-z_]\w*", args.input.stem) is None:
-        parser.error("input filename stem must be a C++ identifier")
     if args.device < 0:
         parser.error("--device must be non-negative")
     if args.run and not args.host:
@@ -85,46 +91,65 @@ def main():
 
     clang = args.clang or shutil.which("clang++")
     opt = args.opt or shutil.which("opt-14")
+    linker = args.llvm_link or shutil.which("llvm-link-14")
     if not clang or not Path(clang).is_file():
         parser.error("Clang with NVPTX support is required; use --clang")
     if not opt or not Path(opt).is_file():
         parser.error("opt-14 is required for opaque-pointer normalization; use --opt")
+    if not linker or not Path(linker).is_file():
+        parser.error("llvm-link-14 is required; use --llvm-link")
     root = Path(__file__).resolve().parent
     output = args.output.resolve()
     frontend_dir = output / "frontend"
     frontend_dir.mkdir(parents=True, exist_ok=True)
     (output / "build").mkdir(exist_ok=True)
-    name = re.sub(r"^nvcc_", "hivm_", args.input.stem)
-    original_llvm = frontend_dir / (args.input.stem + "_O1.ll")
-    llvm = frontend_dir / (args.input.stem + ".ll")
-    clang_command = [
-        str(clang), "-x", "cuda", "--cuda-device-only", "-nocudainc", "-nocudalib",
-        "--cuda-gpu-arch=sm_70", "-S", "-emit-llvm", "-O1", "-std=c++14",
-        "-include", str(root / "templates" / "clang_cuda_compat.h"),
-    ]
-    for include in args.include:
-        clang_command.extend(["-I" + str(include.resolve())])
-    clang_command.extend([str(args.input.resolve()), "-o", str(original_llvm)])
-    run_checked(clang_command)
+    name = args.name or re.sub(r"^nvcc_", "hivm_", inputs[0].stem)
+    if re.fullmatch(r"[A-Za-z_]\w*", name) is None:
+        parser.error("module name must be a non-empty C++ identifier")
+
+    clang_commands = []
+    original_llvm = []
+    for input_path in inputs:
+        original = frontend_dir / (input_path.stem + "_O1.ll")
+        command = [
+            str(clang), "-x", "cuda", "--cuda-device-only", "-nocudainc", "-nocudalib",
+            "--cuda-gpu-arch=sm_70", "-S", "-emit-llvm", "-O1", "-gline-tables-only",
+            "-std=c++14", "-include", str(root / "templates" / "clang_cuda_compat.h"),
+        ]
+        for include in args.include:
+            command.extend(["-I" + str(include.resolve())])
+        command.extend([str(input_path), "-o", str(original)])
+        run_checked(command)
+        clang_commands.append(command)
+        original_llvm.append(original)
+
     source_ast = None
     if args.thread_block or args.emit_host:
-        ast_command = [item for item in clang_command[:-3]
-                       if item not in ("-S", "-emit-llvm")]
-        ast_command.extend(["-fsyntax-only", "-Xclang", "-ast-dump=json",
-                            str(args.input.resolve())])
-        ast_result = run_checked(ast_command)
-        source_ast = json.loads(ast_result.stdout)
+        ast_roots = []
+        for input_path, command in zip(inputs, clang_commands):
+            ast_command = [item for item in command[:-3]
+                           if item not in ("-S", "-emit-llvm")]
+            ast_command.extend(["-fsyntax-only", "-Xclang", "-ast-dump=json", str(input_path)])
+            ast_result = run_checked(ast_command)
+            ast_roots.append(json.loads(ast_result.stdout))
+            (frontend_dir / (input_path.stem + ".ast.json")).write_text(ast_result.stdout)
+        source_ast = {"kind": "TranslationUnitDecl", "inner": ast_roots}
         try:
             args.kernels = resolve_kernels(args.kernels, source_ast)
         except ValueError as error:
             parser.error(str(error))
-        (frontend_dir / (args.input.stem + ".ast.json")).write_text(ast_result.stdout)
-    opt_command = [str(opt), "-S", "-opaque-pointers", str(original_llvm), "-o", str(llvm)]
+        (frontend_dir / (name + ".ast.json")).write_text(json.dumps(source_ast))
+
+    typed_llvm = frontend_dir / (name + ".typed.ll")
+    link_command = [str(linker), "-S"] + [str(path) for path in original_llvm] + ["-o", str(typed_llvm)]
+    run_checked(link_command)
+    llvm = frontend_dir / (name + ".ll")
+    opt_command = [str(opt), "-S", "-opaque-pointers", str(typed_llvm), "-o", str(llvm)]
     run_checked(opt_command)
 
     replacements = {
         "{{NAME}}": name,
-        "{{INPUT_STEM}}": args.input.stem,
+        "{{INPUT_STEM}}": name,
         "{{KERNELS}}": ",".join(args.kernels),
         "{{NPUIR_BUILD}}": str(args.npuir_build or ""),
         "{{PLUGIN_BUILD}}": str(args.plugin_build or ""),
@@ -140,20 +165,25 @@ def main():
         (output / "host").mkdir(exist_ok=True)
         shutil.copyfile(args.host, output / "host" / "main.cpp")
 
+    source_hashes = [{"path": str(path), "sha256": sha(path.read_bytes())} for path in inputs]
     report = {
         "status": "frontend-ready",
         "frontend": frontend_version(clang),
+        "linker": frontend_version(linker),
         "opaque_pointer_normalization": frontend_version(opt),
         "lowering": "native C++ NVVM/LLVM IR to HIVM pass",
         "kernel_pipeline": kernel_pipeline(args.kernels, args.thread_block),
         "execution": "thread_block" if args.thread_block else "straight_line",
         "backend": "bishengir-compile --enable-hivm-compile",
         "target": args.target,
-        "input": str(args.input.resolve()),
-        "frontend_command": clang_command,
+        "input": str(inputs[0]),
+        "source_files": source_hashes,
+        "frontend_command": clang_commands[0],
+        "frontend_commands": clang_commands,
+        "llvm_link_command": link_command,
         "opaque_pointer_command": opt_command,
-        "source_ast": "frontend/" + args.input.stem + ".ast.json" if source_ast is not None else None,
-        "input_sha256": sha(args.input.read_bytes()),
+        "source_ast": "frontend/" + name + ".ast.json" if source_ast is not None else None,
+        "input_sha256": sha(inputs[0].read_bytes()) if len(inputs) == 1 else source_hashes,
         "llvm_sha256": sha(llvm.read_bytes()),
         "npuir_build": str(args.npuir_build or ""),
         "plugin_build": str(args.plugin_build or ""),
@@ -200,6 +230,12 @@ def main():
                 report["remote_command_returncode"] = error.returncode
                 if error.stderr:
                     report["diagnostic"] = error.stderr
+                    locations = locate_diagnostics(error.stderr, llvm.read_text(), args.kernels)
+                    if locations:
+                        report["source_locations"] = locations
+                        for location in locations:
+                            print("source: {file}:{line}:{column} ({kernel}, {operation})".format(
+                                **location), file=sys.stderr)
             report_path.write_text(json.dumps(report, indent=2) + "\n")
             remote_report = "{}/migration_report.json".format(args.remote_dir.rstrip("/"))
             subprocess.run(["scp", str(report_path),

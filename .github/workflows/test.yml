@@ -28,7 +28,7 @@ jobs:
       - name: Install Clang NVPTX front end
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang
+          sudo apt-get install -y clang llvm-14
 
       - name: Install NVIDIA nvcc front end
         run: |
@@ -42,10 +42,11 @@ jobs:
           gcc --version
           g++ --version
           clang++ --version
+          llvm-link-14 --version
           "$PWD/.nvcc/bin/nvcc" --version
 
       - name: Check Python syntax
-        run: python -m py_compile ascend_migrate.py nvcc_ascend.py npuir_ascend.py nvvm_ascend.py host_codegen.py library_codegen.py source_abi.py migrate_library.py
+        run: python -m py_compile ascend_migrate.py nvcc_ascend.py npuir_ascend.py nvvm_ascend.py host_codegen.py library_codegen.py source_abi.py source_diagnostics.py migrate_library.py
 
       - name: Run hardware-independent tests
         run: python -m unittest discover -s tests -v
