@@ -159,8 +159,13 @@ public:
       mlir::Value workers = intrinsic("hivm.hir.get_block_num");
       auto lower = builder.create<mlir::arith::IndexCastOp>(
           location, builder.getIndexType(), worker);
+      mlir::Value nativeGridSize = gridSize;
+      if (threeD) {
+        auto xy = builder.create<mlir::arith::MulIOp>(location, gridSize, gridSizeY);
+        nativeGridSize = builder.create<mlir::arith::MulIOp>(location, xy, gridSizeZ);
+      }
       auto upper = builder.create<mlir::arith::IndexCastOp>(
-          location, builder.getIndexType(), gridSize);
+          location, builder.getIndexType(), nativeGridSize);
       auto step = builder.create<mlir::arith::IndexCastOp>(
           location, builder.getIndexType(), workers);
       blockLoop = builder.create<mlir::scf::ForOp>(location, lower, upper, step);

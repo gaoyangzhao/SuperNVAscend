@@ -93,6 +93,8 @@ def main():
         parser.error("--three-d requires --thread-block")
     if args.native_grid and not args.thread_block:
         parser.error("--native-grid requires --thread-block")
+    if args.native_grid and args.three_d:
+        parser.error("--native-grid currently supports one-dimensional grids; use the explicit 3D fallback")
     if args.device < 0:
         parser.error("--device must be non-negative")
     if args.run and not args.host:

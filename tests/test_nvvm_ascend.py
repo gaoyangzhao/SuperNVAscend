@@ -82,6 +82,17 @@ class NativePassCommandTests(unittest.TestCase):
             makefile = (output / "Makefile").read_text()
             self.assertIn("NATIVE_GRID := native-grid", makefile)
 
+    def test_native_grid_rejects_three_d(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run([
+                sys.executable, str(ROOT / "nvvm_ascend.py"),
+                str(ROOT / "examples" / "nvcc_three_d.cu"),
+                "--output", str(Path(directory) / "out"), "--kernels", "ThreeDKernel",
+                "--thread-block", "--native-grid", "--three-d",
+            ], cwd=ROOT, text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("one-dimensional grids", result.stderr)
+
     @unittest.skipUnless(CLANG and OPT and LLVM_LINK, "Clang NVPTX, opt-14, and llvm-link-14 are required")
     def test_shared_sync_frontend(self):
         with tempfile.TemporaryDirectory() as directory:

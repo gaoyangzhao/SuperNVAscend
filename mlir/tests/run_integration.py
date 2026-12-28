@@ -219,6 +219,15 @@ def main():
             compile_kernel("nvcc_control_flow.mlir", "hivm_control_flow", case,
                            thread_block_kernels="ConditionalScaleKernel,LoopSumKernel",
                            emit_abi=True, native_grid=True)
+            result = subprocess.run([
+                str(opt), str(ROOT / "mlir" / "tests" / "nvcc_control_flow.mlir"),
+                "--load-pass-plugin=" + str(plugin),
+                '--pass-pipeline=builtin.module(super-nvvm-to-hivm{thread-block-kernels=ConditionalScaleKernel native-grid three-d-kernels=ConditionalScaleKernel})',
+            ], env=environment, text=True, capture_output=True)
+            if result.returncode == 0 or "only one-dimensional grids" not in result.stderr:
+                print(result.stdout, end="")
+                print(result.stderr, end="")
+                raise SystemExit("three-dimensional native-grid did not produce the expected diagnostic")
             bindings = case / "bindings"
             manifest = json.loads((case / "hivm_control_flow.abi.json").read_text())
             if any(kernel["execution"] != "native_thread_block" for kernel in manifest["kernels"]):

@@ -346,6 +346,11 @@ public:
       signalPassFailure();
       return;
     }
+    if (nativeGrid && !threeDNames.empty()) {
+      getOperation().emitError("native-grid currently supports only one-dimensional grids");
+      signalPassFailure();
+      return;
+    }
     for (llvm::StringRef name : threeDNames) {
       if (!llvm::is_contained(threadBlockNames, name)) {
         getOperation().emitError("3D kernel must also use thread-block mode: " + name);
