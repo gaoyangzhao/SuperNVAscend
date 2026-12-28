@@ -7,4 +7,5 @@ mlir::LogicalResult lowerStraightLineKernel(mlir::LLVM::LLVMFuncOp function,
                                              bool nativeDeviceCalls = false);
 mlir::LogicalResult lowerThreadBlockKernel(mlir::LLVM::LLVMFuncOp function,
                                             bool nativeDeviceCalls = false,
-                                            bool threeD = false);
+                                            bool threeD = false,
+                                            bool nativeGrid = false);

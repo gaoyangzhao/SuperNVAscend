@@ -16,11 +16,14 @@ from source_abi import enrich_manifest, resolve_kernels
 from source_diagnostics import locate_diagnostics
 
 
-def kernel_pipeline(kernels, thread_block=False, abi_output=None, native_device_calls=False, three_d=False):
+def kernel_pipeline(kernels, thread_block=False, abi_output=None, native_device_calls=False,
+                    three_d=False, native_grid=False):
     option = "thread-block-kernels" if thread_block else "straight-line-kernels"
     options = option + "=" + ",".join(kernels)
     if native_device_calls:
         options += " native-device-calls"
+    if native_grid:
+        options += " native-grid"
     if three_d:
         options += " three-d-kernels=" + ",".join(kernels)
     if abi_output is not None:
@@ -57,6 +60,8 @@ def main():
                         help="Lower selected kernels with logical block/thread indices and scalar CFG support")
     parser.add_argument("--native-device-calls", action="store_true",
                         help="Lower eligible direct scalar device calls without inlining")
+    parser.add_argument("--native-grid", action="store_true",
+                        help="Schedule logical blocks on persistent native Ascend workers")
     parser.add_argument("--three-d", action="store_true",
                         help="Enable the logical 3D grid/block ABI for selected thread-block kernels")
     parser.add_argument("--emit-host", action="store_true",
@@ -86,6 +91,8 @@ def main():
         parser.error("every kernel must be a C++ identifier")
     if args.three_d and not args.thread_block:
         parser.error("--three-d requires --thread-block")
+    if args.native_grid and not args.thread_block:
+        parser.error("--native-grid requires --thread-block")
     if args.device < 0:
         parser.error("--device must be non-negative")
     if args.run and not args.host:
@@ -173,6 +180,7 @@ def main():
         "{{KERNEL_MODE}}": "thread-block-kernels" if args.thread_block else "straight-line-kernels",
         "{{ABI_OPTION}}": "abi-output=build/" + name + ".abi.json" if args.emit_host else "",
         "{{NATIVE_CALLS}}": "native-device-calls" if args.native_device_calls else "",
+        "{{NATIVE_GRID}}": "native-grid" if args.native_grid else "",
         "{{THREE_D}}": "three-d-kernels=" + ",".join(args.kernels) if args.three_d else "",
     }
     makefile = (root / "templates" / "NativeMakefile.tmpl").read_text()
@@ -195,9 +203,11 @@ def main():
         "lowering": "native C++ NVVM/LLVM IR to HIVM pass",
         "kernel_pipeline": kernel_pipeline(args.kernels, args.thread_block,
                                            native_device_calls=args.native_device_calls,
-                                           three_d=args.three_d),
+                                           three_d=args.three_d, native_grid=args.native_grid),
         "three_d": args.three_d,
-        "execution": "thread_block" if args.thread_block else "straight_line",
+        "native_grid": args.native_grid,
+        "execution": ("native_thread_block" if args.native_grid else
+                      "thread_block" if args.thread_block else "straight_line"),
         "backend": "bishengir-compile --enable-hivm-compile",
         "target": args.target,
         "input": str(inputs[0]),

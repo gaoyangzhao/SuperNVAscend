@@ -65,6 +65,40 @@ class NativePassCommandTests(unittest.TestCase):
             self.assertIn("llvm-link", report["llvm_link_command"][0])
 
     @unittest.skipUnless(CLANG and OPT and LLVM_LINK, "Clang NVPTX, opt-14, and llvm-link-14 are required")
+    def test_native_grid_frontend(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "native-grid"
+            result = subprocess.run([
+                sys.executable, str(ROOT / "nvvm_ascend.py"),
+                str(ROOT / "examples" / "nvcc_control_flow.cu"),
+                "--output", str(output), "--kernels", "ConditionalScaleKernel", "LoopSumKernel",
+                "--thread-block", "--native-grid",
+            ], cwd=ROOT, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads((output / "migration_report.json").read_text())
+            self.assertTrue(report["native_grid"])
+            self.assertEqual(report["execution"], "native_thread_block")
+            self.assertIn("native-grid", report["kernel_pipeline"])
+            makefile = (output / "Makefile").read_text()
+            self.assertIn("NATIVE_GRID := native-grid", makefile)
+
+    @unittest.skipUnless(CLANG and OPT and LLVM_LINK, "Clang NVPTX, opt-14, and llvm-link-14 are required")
+    def test_shared_sync_frontend(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "shared-sync"
+            result = subprocess.run([
+                sys.executable, str(ROOT / "nvvm_ascend.py"),
+                str(ROOT / "examples" / "nvcc_shared_sync.cu"),
+                "--output", str(output), "--kernels", "SharedReverseKernel",
+                "--thread-block", "--native-grid",
+            ], cwd=ROOT, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            llvm = (output / "frontend" / "hivm_shared_sync.ll").read_text()
+            self.assertIn("call void @SuperCudaSyncThreads()", llvm)
+            self.assertIn("ptr addrspace(3)", llvm)
+            self.assertNotIn("llvm.nvvm.barrier0", llvm)
+
+    @unittest.skipUnless(CLANG and OPT and LLVM_LINK, "Clang NVPTX, opt-14, and llvm-link-14 are required")
     def test_cross_tu_device_calls_and_noinline_diagnostic_input(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "calls"
@@ -173,7 +207,7 @@ class NativePassCommandTests(unittest.TestCase):
             makefile = (output / "Makefile").read_text()
             self.assertIn("KERNELS := NcclSumU64Kernel,NcclSumF32Kernel", makefile)
             self.assertIn("KERNEL_MODE := straight-line-kernels", makefile)
-            self.assertIn("$(KERNEL_MODE)=$(KERNELS) $(NATIVE_CALLS) $(THREE_D) $(ABI_OPTION)", makefile)
+            self.assertIn("$(KERNEL_MODE)=$(KERNELS) $(NATIVE_CALLS) $(NATIVE_GRID) $(THREE_D) $(ABI_OPTION)", makefile)
             self.assertTrue((output / "host" / "main.cpp").is_file())
             report = json.loads((output / "migration_report.json").read_text())
             self.assertEqual(report["status"], "frontend-ready")

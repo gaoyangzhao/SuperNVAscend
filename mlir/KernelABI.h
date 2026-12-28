@@ -22,6 +22,7 @@ llvm::SmallVector<std::string> captureKernelAccesses(
 mlir::LogicalResult appendKernelABI(mlir::ModuleOp module, llvm::StringRef name,
                                     bool threadBlock,
                                     const llvm::SmallVector<std::string> &accesses,
+                                    bool nativeGrid,
                                     llvm::SmallVectorImpl<KernelABI> &kernels);
 mlir::LogicalResult writeKernelABIs(mlir::ModuleOp module, llvm::StringRef path,
                                     const llvm::SmallVectorImpl<KernelABI> &kernels);

@@ -317,6 +317,11 @@ public:
       llvm::cl::desc("Lower direct scalar device functions to native func.call"),
       llvm::cl::init(false)};
 
+  Pass::Option<bool> nativeGrid{
+      *this, "native-grid",
+      llvm::cl::desc("Schedule logical blocks on persistent native workers"),
+      llvm::cl::init(false)};
+
   Pass::Option<std::string> threeDKernels{
       *this, "three-d-kernels",
       llvm::cl::desc("Comma-separated thread-block kernels with 3D grid/block ABI"),
@@ -336,6 +341,11 @@ public:
         .split(threadBlockNames, ',', -1, false);
     llvm::SmallVector<llvm::StringRef> threeDNames;
     llvm::StringRef(threeDKernels.getValue()).split(threeDNames, ',', -1, false);
+    if (nativeGrid && threadBlockNames.empty()) {
+      getOperation().emitError("native-grid requires at least one thread-block kernel");
+      signalPassFailure();
+      return;
+    }
     for (llvm::StringRef name : threeDNames) {
       if (!llvm::is_contained(threadBlockNames, name)) {
         getOperation().emitError("3D kernel must also use thread-block mode: " + name);
@@ -374,6 +384,8 @@ public:
                                         << ": indirect native device calls are unsupported";
               return false;
             }
+            if (*callee == "SuperCudaSyncThreads")
+              continue;
             auto target = definitions.find(*callee);
             if (target == definitions.end()) {
               call.emitError("kernel ") << function.getName()
@@ -438,7 +450,7 @@ public:
                                 mlir::UnitAttr::get(&getContext()));
         emitExplicitBlockAdd(function);
         if (mlir::failed(appendKernelABI(getOperation(), name, false, accesses,
-                                         kernelABIs))) {
+                                         false, kernelABIs))) {
           signalPassFailure();
           succeeded = false;
         }
@@ -451,9 +463,10 @@ public:
         getOperation()->setAttr("memref.memref_as_ptr",
                                 mlir::UnitAttr::get(&getContext()));
         bool threeD = llvm::is_contained(threeDNames, function.getName());
-        if (mlir::failed(lowerThreadBlockKernel(function, nativeDeviceCalls, threeD)) ||
+        if (mlir::failed(lowerThreadBlockKernel(function, nativeDeviceCalls, threeD,
+                                                nativeGrid)) ||
             mlir::failed(appendKernelABI(getOperation(), name, true, accesses,
-                                         kernelABIs))) {
+                                         nativeGrid, kernelABIs))) {
           signalPassFailure();
           succeeded = false;
           return;
@@ -468,7 +481,7 @@ public:
                                 mlir::UnitAttr::get(&getContext()));
         if (mlir::failed(lowerStraightLineKernel(function, nativeDeviceCalls)) ||
             mlir::failed(appendKernelABI(getOperation(), name, false, accesses,
-                                         kernelABIs))) {
+                                         false, kernelABIs))) {
           signalPassFailure();
           succeeded = false;
           return;

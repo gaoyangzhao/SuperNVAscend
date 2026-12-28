@@ -23,18 +23,22 @@ def identifier(value):
 def validate_kernel(kernel):
     identifier(kernel.get("name"))
     execution = kernel.get("execution")
-    if execution not in ("straight_line", "thread_block"):
+    if execution not in ("straight_line", "thread_block", "native_thread_block"):
         raise ValueError("unsupported kernel execution mode: " + repr(execution))
+    native_grid = execution == "native_thread_block"
     parameters = kernel.get("parameters")
     if not isinstance(parameters, list):
         raise ValueError("kernel parameters must be a list")
-    execution_count = 2 if execution == "thread_block" else 1
-    if (execution == "thread_block" and len(parameters) >= 3 and
-            parameters[-1].get("kind") == "grid_size"):
-        execution_count = 3
-    if (execution == "thread_block" and len(parameters) >= 8 and
-            parameters[-1].get("kind") == "block_size_z"):
-        execution_count = 8
+    execution_count = 2 if execution != "straight_line" else 1
+    if not native_grid:
+        if (execution == "thread_block" and len(parameters) >= 3 and
+                parameters[-1].get("kind") == "grid_size"):
+            execution_count = 3
+        if (execution == "thread_block" and len(parameters) >= 8 and
+                parameters[-1].get("kind") == "block_size_z"):
+            execution_count = 8
+    elif len(parameters) >= 7 and parameters[-1].get("kind") == "block_size_z":
+        execution_count = 7
     if len(parameters) < execution_count:
         raise ValueError("missing logical block parameters")
     for parameter in parameters:
@@ -49,12 +53,18 @@ def validate_kernel(kernel):
         if parameter.get("kind") == "memref" and parameter.get(
                 "access", "read_write") not in ("read_only", "write_only", "read_write"):
             raise ValueError("unsupported memref access attribute")
-    expected = ["block_id", "block_size"][:2 if execution == "thread_block" else 1]
-    if execution_count == 8:
-        expected = ["block_id", "block_size", "grid_size", "grid_size_y", "grid_size_z",
-                    "block_size_x", "block_size_y", "block_size_z"]
-    elif execution_count == 3:
-        expected.append("grid_size")
+    if native_grid:
+        expected = ["block_size", "grid_size"]
+        if execution_count == 7:
+            expected = ["block_size", "grid_size", "grid_size_y", "grid_size_z",
+                        "block_size_x", "block_size_y", "block_size_z"]
+    else:
+        expected = ["block_id", "block_size"][:2 if execution == "thread_block" else 1]
+        if execution_count == 8:
+            expected = ["block_id", "block_size", "grid_size", "grid_size_y", "grid_size_z",
+                        "block_size_x", "block_size_y", "block_size_z"]
+        elif execution_count == 3:
+            expected.append("grid_size")
     if [parameter.get("kind") for parameter in parameters[-execution_count:]] != expected:
         raise ValueError("execution parameters must follow the original kernel arguments")
     for parameter in parameters[:-execution_count]:
@@ -82,7 +92,7 @@ def signature(kernel, data_parameters):
         else:
             arguments.append((source_type or scalar) + " " + name)
     arguments.append("std::uint64_t grid")
-    if kernel["execution"] == "thread_block":
+    if kernel["execution"] != "straight_line":
         arguments.append("std::uint64_t block_size")
     return arguments
 
@@ -144,7 +154,7 @@ def generate_bindings(manifest, output_directory):
         "    std::uint64_t stride;",
         "};",
         "",
-        "SuperDynamicMemref descriptor(const void* pointer, std::uint64_t size)",
+        "SuperDynamicMemref descriptor(const volatile void* pointer, std::uint64_t size)",
         "{",
         "    return {const_cast<void*>(pointer), const_cast<void*>(pointer), 0, size, 1};",
         "}",
@@ -274,6 +284,7 @@ def generate_bindings(manifest, output_directory):
 
     for kernel in kernels:
         name, execution = kernel["name"], kernel["execution"]
+        native_grid = execution == "native_thread_block"
         data, execution_parameters = validate_kernel(kernel)
         three_d = any(parameter["kind"] == "block_size_z" for parameter in execution_parameters)
         arguments = signature(kernel, data)
@@ -310,16 +321,23 @@ def generate_bindings(manifest, output_directory):
                 "        return 1;",
             ])
         else:
-            source.extend([
-                "    if (!context || grid > 0xffffffffULL)",
-                "        return 1;",
-            ])
-            if execution == "thread_block":
+            if native_grid:
+                source.extend([
+                    "    if (!context || grid == 0 || grid > 0xffffffffULL)",
+                    "        return 1;",
+                ])
+            else:
+                source.extend([
+                    "    if (!context || grid > 0xffffffffULL)",
+                    "        return 1;",
+                ])
+            if execution != "straight_line":
                 source.extend([
                     "    if (block_size == 0 || block_size > 0xffffffffULL)",
                     "        return 1;",
                 ])
-        source.append("    for (std::uint64_t block = 0; block < grid; ++block) {")
+        if not native_grid:
+            source.append("    for (std::uint64_t block = 0; block < grid; ++block) {")
         initializers = []
         for parameter in data:
             if parameter["kind"] == "memref":
@@ -340,13 +358,25 @@ def generate_bindings(manifest, output_directory):
                                      "block_size_z": "block_z"}[kind])
             else:
                 initializers.append("block")
-        source.append("        SuperParam" + name + " param{" + ", ".join(initializers) + "};")
+        indent = "    " if native_grid else "        "
+        source.append(indent + "SuperParam" + name + " param{" + ", ".join(initializers) + "};")
+        if native_grid:
+            source.extend([
+                "    constexpr std::uint64_t workers = 40;",
+                "    auto status = rtKernelLaunch(\"" + name + "\", workers, &param, sizeof(param),",
+                "        nullptr, context->stream);",
+                "    if (status != RT_ERROR_NONE)",
+                "        return static_cast<int>(status);",
+            ])
+        else:
+            source.extend([
+                "        auto status = rtKernelLaunch(\"" + name + "\", 1, &param, sizeof(param),",
+                "            nullptr, context->stream);",
+                "        if (status != RT_ERROR_NONE)",
+                "            return static_cast<int>(status);",
+                "    }",
+            ])
         source.extend([
-            "        auto status = rtKernelLaunch(\"" + name + "\", 1, &param, sizeof(param),",
-            "            nullptr, context->stream);",
-            "        if (status != RT_ERROR_NONE)",
-            "            return static_cast<int>(status);",
-            "    }",
             "    return 0;",
             "}",
             "",

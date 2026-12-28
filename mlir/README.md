@@ -131,11 +131,17 @@ The reduction passes two descriptors followed by `nPacks`: 11 64-bit values tota
 
 `examples/nvcc_explicit_block_add.cu` uses `blockIdx.x` through the frontend compatibility shim. The C++ pass replaces the `@blockIdx` global read with an explicit `blockId` parameter, removes the placeholder global, and emits a direct `BlockAdd` HIVM function. `examples/hivm_explicit_block_main.cpp` launches one logical block at a time and supplies `blockId` explicitly.
 
-This is a correctness fallback for logical block indexing. It does not claim that native multi-block `get_block_idx` scheduling has been solved. All 16 output values have been verified on Ascend 910B3.
+This is a correctness fallback for logical block indexing. All 16 output values have been verified on Ascend 910B3. For persistent native scheduling, use `--native-grid` as described below.
+
+## Persistent native grid and bounded block cooperation
+
+Native-grid lowering reads `hivm.hir.get_block_idx` and `get_block_num` at function entry. A device-side loop visits logical blocks with the physical worker count as its stride, and the existing thread loop executes inside that block loop. The generated host starts 40 AIV workers once on Ascend 910B3. The ABI uses `native_thread_block` with `blockSize` and grid dimensions instead of an explicit `blockId`. Ten consecutive 67-logical-block control-flow runs passed on 910B3.
+
+Fixed scalar shared arrays are represented by UB `memref.alloc` operations. A single `SuperCudaSyncThreads` call in a single-basic-block kernel creates two ordered logical-thread phases. Each phase rebuilds its temporary scalar/pointer mappings while retaining the shared allocation. The lowering rejects volatile accesses and values loaded before the barrier that cannot be preserved through recomputation. Multiple barriers, divergent control flow, dynamic shared memory, cooperative native device calls, and general CUDA memory ordering are rejected.
 
 ## Logical threads, CFG, and generated host bindings
 
-Thread-block lowering appends `blockId` and `blockSize` to the direct kernel parameters. The host launches one logical block at a time. A device-side `scf.for` iterates over `threadIdx.x`; `scf.execute_region` preserves the original scalar CFG, including branches, block arguments, loop backedges, and early returns. The implementation is for independent logical threads: it does not provide block synchronization, shared-memory cooperation, or warp semantics.
+Thread-block lowering appends `blockId` and `blockSize` to the direct kernel parameters. The host launches one logical block at a time. A device-side `scf.for` iterates over `threadIdx.x`; `scf.execute_region` preserves the original scalar CFG, including branches, block arguments, loop backedges, and early returns. Outside the bounded cooperative subset above, the implementation is for independent logical threads without block synchronization or shared-memory cooperation.
 
 The `abi-output` pass option writes JSON after lowering. `host_codegen.py` consumes that manifest:
 
@@ -158,7 +164,7 @@ Pass diagnostics include the kernel name and unsupported operation. `source_diag
 
 ## Integration checks
 
-Run reduction, explicit-block, straight-line, NCCL scalar, control-flow, generated-host, and diagnostic checks:
+Run reduction, explicit-block, straight-line, NCCL scalar, control-flow, generated-host, native-grid, shared-sync, and diagnostic checks:
 
 ```bash
 python3 /path/to/SuperNVAscend/mlir/tests/run_integration.py \
@@ -166,7 +172,7 @@ python3 /path/to/SuperNVAscend/mlir/tests/run_integration.py \
   --plugin-build /path/to/super-nvascend-mlir-build
 ```
 
-A successful run prints `PASS native C++ pass case:` for `struct`, `direct`, `explicit-block`, `straight-line`, `nccl-scalar`, `control-flow`, and `generated-host`, followed by the diagnostic check. The five straight-line and two NCCL scalar kernels each check 16 outputs and two output guards. Control-flow tests use 4 logical blocks × 8 logical threads, a boundary early return, and loop counts 0 and 5. The generated-host case repeats these checks through ABI-derived launch functions.
+A successful run prints `PASS native C++ pass case:` for `struct`, `direct`, `explicit-block`, `straight-line`, `nccl-scalar`, `control-flow`, `generated-host`, `native-grid`, and `shared-sync`, followed by the diagnostic check. The five straight-line and two NCCL scalar kernels each check 16 outputs and two output guards. Control-flow tests use 4 logical blocks × 8 logical threads, a boundary early return, and loop counts 0 and 5. The generated-host case repeats these checks through ABI-derived launch functions. Native-grid uses 67 logical blocks × 8 threads, and shared-sync validates a UB-backed reversal across one phased block barrier plus the unsafe cross-barrier-value diagnostic.
 
 Useful options:
 
@@ -185,4 +191,4 @@ The fixed reduction and original `BlockAdd` hosts currently select device 0 them
 
 ## Current limits
 
-The pass handles the verified reduction CFG, direct `BlockAdd`, selected straight-line kernels, and the tested thread-block scalar CFG. Generic kernels require direct pointer parameters with typed GEP accesses, `i64` memory indices, supported scalar operations, and void returns. Native device helpers require scalar parameters/results and support conditional CFG plus nested direct calls. Structure parameters, pointer casts, pointer-valued CFG arguments, switch/indirect branches, indirect/recursive calls, warp operations, shared memory, atomics, and complete CUDA memory ordering remain unsupported. `gridDim.x` has a lightweight internal ABI; `--three-d` enables x/y/z for all four CUDA builtins and generates 3D plus 1D-compatible host launchers. Logical threads run sequentially and cannot synchronize. Integer, `f32`, and complex-float storage kernels have been validated on hardware; `f64` execution is still unverified. The default frontend uses Clang `-O1` and `opt-14 -opaque-pointers -inline -internalize -globaldce`; native-call mode omits `-inline`. General inline PTX import is not supported by this route. Native multi-block `get_block_idx` is not claimed as solved: the direct experiment still wrote only the first block under both launch forms. The NCCL scalar subset is pinned to upstream revision `351f33fd087e0c4d0cfb99f1c61dc13da7996c28` and does not include the complete NCCL library.
+The pass handles the verified reduction CFG, direct `BlockAdd`, selected straight-line kernels, and the tested thread-block scalar CFG. Generic kernels require direct pointer parameters with typed GEP accesses, `i64` memory indices, supported scalar operations, and void returns. Native device helpers require scalar parameters/results and support conditional CFG plus nested direct calls. Structure parameters, pointer casts, pointer-valued CFG arguments, switch/indirect branches, indirect/recursive calls, warp operations, atomics, and complete CUDA memory ordering remain unsupported. Fixed scalar shared arrays and one phased uniform barrier are supported only under the cooperative restrictions above; logical threads otherwise run sequentially without synchronization. `gridDim.x` has a lightweight internal ABI; `--three-d` enables x/y/z for all four CUDA builtins and generates 3D plus 1D-compatible host launchers. Integer, `f32`, and complex-float storage kernels have been validated on hardware; `f64` execution is still unverified. The default frontend uses Clang `-O1` and `opt-14 -opaque-pointers -inline -internalize -globaldce`; native-call mode omits `-inline`. General inline PTX import is not supported by this route. Persistent native-grid scheduling has been validated with 67 logical blocks on 910B3, while direct `get_block_idx` without the logical-block loop is not a supported CUDA `blockIdx` mapping. The NCCL scalar subset is pinned to upstream revision `351f33fd087e0c4d0cfb99f1c61dc13da7996c28` and does not include the complete NCCL library.

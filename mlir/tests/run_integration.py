@@ -23,8 +23,8 @@ def main():
     parser.add_argument("--npuir-build", type=Path, required=True)
     parser.add_argument("--plugin-build", type=Path, required=True)
     parser.add_argument("--cases", nargs="+",
-                        choices=["reduction", "explicit-block", "straight-line", "nccl-scalar", "control-flow", "generated-host", "diagnostics"],
-                        default=["reduction", "explicit-block", "straight-line", "nccl-scalar", "control-flow", "generated-host", "diagnostics"])
+                        choices=["reduction", "explicit-block", "straight-line", "nccl-scalar", "control-flow", "generated-host", "native-grid", "shared-sync", "diagnostics"],
+                        default=["reduction", "explicit-block", "straight-line", "nccl-scalar", "control-flow", "generated-host", "native-grid", "shared-sync", "diagnostics"])
     parser.add_argument("--compile-only", action="store_true",
                         help="Exercise the pass and BiShengIR backend without NPU execution")
     parser.add_argument("--device", type=int, default=0,
@@ -63,7 +63,7 @@ def main():
         run(command, env=environment)
 
     def compile_kernel(fixture, output_stem, case, kernel_names=None,
-                       thread_block_kernels=None, emit_abi=False):
+                       thread_block_kernels=None, emit_abi=False, native_grid=False):
         case.mkdir()
         lowered = case / (output_stem + ".mlir")
         options = []
@@ -71,6 +71,8 @@ def main():
             options.append("straight-line-kernels=" + kernel_names)
         if thread_block_kernels is not None:
             options.append("thread-block-kernels=" + thread_block_kernels)
+        if native_grid:
+            options.append("native-grid")
         if emit_abi:
             options.append("abi-output=" + str(case / (output_stem + ".abi.json")))
         pipeline = "builtin.module(super-nvvm-to-hivm)"
@@ -212,9 +214,43 @@ def main():
             build_host("hivm_generated_control_flow_main.cpp", host, bindings)
             verify(host, case, "generated-host", args.device)
 
+        if "native-grid" in args.cases:
+            case = directory / "native-grid"
+            compile_kernel("nvcc_control_flow.mlir", "hivm_control_flow", case,
+                           thread_block_kernels="ConditionalScaleKernel,LoopSumKernel",
+                           emit_abi=True, native_grid=True)
+            bindings = case / "bindings"
+            manifest = json.loads((case / "hivm_control_flow.abi.json").read_text())
+            if any(kernel["execution"] != "native_thread_block" for kernel in manifest["kernels"]):
+                raise SystemExit("native-grid ABI did not preserve its execution mode")
+            generate_bindings(manifest, bindings)
+            host = directory / "hivm_native_grid_host"
+            build_host("hivm_native_grid_main.cpp", host, bindings)
+            verify(host, case, "native-grid", args.device)
+
+        if "shared-sync" in args.cases:
+            case = directory / "shared-sync"
+            compile_kernel("nvcc_shared_sync.mlir", "hivm_shared_sync", case,
+                           thread_block_kernels="SharedReverseKernel",
+                           emit_abi=True, native_grid=True)
+            result = subprocess.run([
+                str(opt), str(ROOT / "mlir" / "tests" / "nvcc_shared_sync_unsafe.mlir"),
+                "--load-pass-plugin=" + str(plugin),
+                '--pass-pipeline=builtin.module(super-nvvm-to-hivm{thread-block-kernels=UnsafeBarrierKernel native-grid})',
+            ], env=environment, text=True, capture_output=True)
+            if result.returncode == 0 or "pre-barrier memory value" not in result.stderr:
+                print(result.stdout, end="")
+                print(result.stderr, end="")
+                raise SystemExit("unsafe cross-barrier value did not produce the expected diagnostic")
+            bindings = case / "bindings"
+            generate_bindings(json.loads((case / "hivm_shared_sync.abi.json").read_text()),
+                              bindings)
+            host = directory / "hivm_shared_sync_host"
+            build_host("hivm_shared_sync_main.cpp", host, bindings)
+            verify(host, case, "shared-sync", args.device)
+
         if "diagnostics" in args.cases:
             check_diagnostics(directory)
-
 
 if __name__ == "__main__":
     main()

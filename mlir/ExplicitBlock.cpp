@@ -88,21 +88,34 @@ void emitExplicitBlockAdd(mlir::LLVM::LLVMFuncOp function) {
 
 mlir::LogicalResult removeBuiltinGlobals(mlir::ModuleOp module) {
   bool used = false;
+  bool sharedUsed = false;
   module.walk([&](mlir::LLVM::AddressOfOp address) {
     llvm::StringRef name = address.getGlobalName();
-    if (name == "blockIdx" || name == "blockDim" || name == "threadIdx")
+    if (name == "blockIdx" || name == "blockDim" || name == "threadIdx" ||
+        name == "gridDim")
       used = true;
+    else
+      sharedUsed = true;
   });
   if (used)
     return module.emitError("CUDA index placeholder remains used by an unlowered function");
+  if (sharedUsed)
+    return module.emitError("shared global remains used by an unlowered function");
   auto *body = module.getBody();
   for (auto iterator = body->begin(); iterator != body->end();) {
-    auto global = mlir::dyn_cast<mlir::LLVM::GlobalOp>(&*iterator++);
+    mlir::Operation *operation = &*iterator++;
+    auto global = mlir::dyn_cast<mlir::LLVM::GlobalOp>(operation);
     if (global) {
       llvm::StringRef name = global.getName();
-      if (name == "blockIdx" || name == "blockDim" || name == "threadIdx")
+      if (name == "blockIdx" || name == "blockDim" || name == "threadIdx" ||
+          name == "gridDim" || mlir::isa<mlir::LLVM::LLVMArrayType>(global.getType()))
         global.erase();
+      continue;
     }
+    auto function = mlir::dyn_cast<mlir::LLVM::LLVMFuncOp>(operation);
+    if (function && function.getName() == "SuperCudaSyncThreads" &&
+        function.getBody().empty())
+      function.erase();
   }
   return mlir::success();
 }
